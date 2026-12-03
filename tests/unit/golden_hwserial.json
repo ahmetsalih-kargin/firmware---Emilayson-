@@ -1,5 +1,5 @@
 {
- "_about": "hwserial/hwprofile output of commit ad1aad7 (before phase 6.2) for these fixtures; regenerate only on a deliberate format change",
+ "_about": "hwserial/hwprofile output of commit ad1aad7 (before phase 6.2) for these fixtures; regenerate only on a deliberate format change; regenerated deliberately: 'Error in opening the device' is device_open_failed (no class), class words count only within one SGR-reset piece (hwserial doc)",
  "fixtures": [
   "hw_binary.log",
   "hw_clean.log",
@@ -33,9 +33,11 @@
   },
   "events": {
    "device_open_failed": {
-    "count": 1,
+    "count": 3,
     "samples": [
-     "/bin/sh: can't open /dev/ttyS1: No such file"
+     "/bin/sh: can't open /dev/ttyS1: No such file",
+     "Starting watchdog.          Error in opening the device.",
+     "Starting Reset Detect.      Error in opening the device"
     ]
    },
    "gpio_error": {
@@ -89,11 +91,8 @@
     ]
    },
    "watchdog_error": {
-    "count": 2,
-    "samples": [
-     "Starting watchdog.          Error in opening the device.",
-     "Starting Reset Detect.      Error in opening the device"
-    ]
+    "count": 0,
+    "samples": []
    }
   },
   "logs": [
@@ -224,9 +223,11 @@
    },
    "events": {
     "device_open_failed": {
-     "count": 1,
+     "count": 3,
      "samples": [
-      "/bin/sh: can't open /dev/ttyS1: No such file"
+      "/bin/sh: can't open /dev/ttyS1: No such file",
+      "Starting watchdog.          Error in opening the device.",
+      "Starting Reset Detect.      Error in opening the device"
      ]
     },
     "gpio_error": {
@@ -280,11 +281,8 @@
      ]
     },
     "watchdog_error": {
-     "count": 2,
-     "samples": [
-      "Starting watchdog.          Error in opening the device.",
-      "Starting Reset Detect.      Error in opening the device"
-     ]
+     "count": 0,
+     "samples": []
     }
    },
    "logs": [
@@ -399,11 +397,13 @@
   },
   "notes": [
    "ioctl_hints are string-level hints (request names found as text), not observed ioctl calls",
+   "dynamic: device_open_failed: 2 of the first 3 samples name no device (no class): Starting watchdog.          Error in opening the device.",
    "dynamic: hook_register_failed x3: firmadyne: Cannot register character device: watchdog, 0xa, 0x82!",
    "dynamic: kernel_panic x1: Kernel panic - not syncing: VFS: Unable to mount root fs on unknown-block(0,0)",
    "dynamic: module_load_failed x1: insmod: can't insert '/lib/modules/nf_nat_proto_gre.ko': unknown symbol in module, or unknown par...",
+   "dynamic: no_such_device: 3 of the first 5 samples name no device (no class): wifia0: WLC_GET_VAR(chanspec): No such device",
    "dynamic: segfault x1: do_page_fault(): sending SIGSEGV to hostapd_tr for invalid read access from 00000004",
-   "FAILING at runtime: gpio, watchdog, mtd, nvram, uart"
+   "FAILING at runtime: gpio, mtd, nvram, uart"
   ],
   "peripherals": {
    "gpio": {
@@ -452,10 +452,8 @@
     "status": "failing"
    },
    "watchdog": {
-    "evidence": [
-     "event watchdog_error x2: Starting watchdog.          Error in opening the device."
-    ],
-    "status": "failing"
+    "evidence": [],
+    "status": "not-referenced"
    },
    "wlan": {
     "evidence": [],
@@ -1115,8 +1113,11 @@
    "devices": {},
    "events": {
     "device_open_failed": {
-     "count": 0,
-     "samples": []
+     "count": 2,
+     "samples": [
+      "Starting watchdog.          Error in opening the device.",
+      "Starting Reset Detect.      Error in opening the device"
+     ]
     },
     "gpio_error": {
      "count": 0,
@@ -1147,11 +1148,8 @@
      "samples": []
     },
     "watchdog_error": {
-     "count": 2,
-     "samples": [
-      "Starting watchdog.          Error in opening the device.",
-      "Starting Reset Detect.      Error in opening the device"
-     ]
+     "count": 0,
+     "samples": []
     }
    },
    "logs": [

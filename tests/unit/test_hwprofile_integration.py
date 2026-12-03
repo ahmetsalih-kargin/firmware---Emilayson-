@@ -47,6 +47,11 @@ def rig(repo_root, tmp_path, monkeypatch):
     workdir.mkdir(parents=True)
     log = workdir / "qemu.initial.serial.log"
     shutil.copyfile(repo_root / "tests" / "fixtures" / "serial" / SERIAL, log)
+    # The recorded WNAP320 lines ("Error in opening the device") name no device
+    # and no longer count for the watchdog; add one that names it, so the
+    # profile still has a failing peripheral to put first in the summary.
+    with open(log, "ab") as f:
+        f.write(b"watchdog: /dev/watchdog: Error in opening the device\n")
 
     cfg = config.load(str(repo_root))
     pipe = Pipeline(cfg, "check", "dlink", Reporter(out=io.StringIO(), color=False))

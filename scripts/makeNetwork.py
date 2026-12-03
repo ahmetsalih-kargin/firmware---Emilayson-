@@ -75,6 +75,109 @@ MAX_WARNINGS = 5        # per parser call, so a flood of bad lines cannot flood 
 _THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
 
 
+# ---------------------------------------------------------------------------
+# libhwmock (opt-in, FIRMAE_HWMOCK=1 in the host environment; see firmae.config)
+#
+# firmae/image.py installs /firmadyne/libhwmock.so, /firmadyne/hwmock.conf and
+# the wrapper /firmadyne/hwinit.sh (scripts/hwinit.sh). Here the kernel's init
+# argument is replaced by the wrapper, and the init the kernel would have run
+# without it goes to /firmadyne/hwinit.target. The wrapper appends the library
+# to LD_PRELOAD (PID 1 inherits LD_PRELOAD=/firmadyne/libnvram*.so from the
+# FirmAE kernel) and execs that target, so every process of the guest loads
+# the library. The guest library does not read FIRMAE_HWMOCK (a host-only
+# option): it is active iff /firmadyne/hwmock.conf exists and is readable. /etc/ld.so.preload (uClibc does not
+# read it), an export in preInit.sh (never runs as init: see below) and an
+# extra init= (the MIPS command line is cut at 255 characters and is already
+# ~240 long) were tried on a real image and did not work.
+#
+# The same value is used for the initial emulation (run.<arch>.sh, started
+# below) and for the final one (QEMU_INIT of emulation.conf, read by
+# scripts/emulate.sh): network inference then sees the guest boot exactly as
+# run.sh will boot it, and both serial logs carry the [hwmock] lines that
+# firmae.hwserial counts.
+#
+# Init decision table. FirmAE's kernels have no initramfs, and inferNetwork()
+# produces only these two QEMU_INIT values:
+#
+#   QEMU_INIT today                kernel runs today            with FIRMAE_HWMOCK=1
+#   -----------------------------  ---------------------------  ----------------------------------
+#   init=/firmadyne/preInit.sh     /firmadyne/preInit.sh        init=/firmadyne/hwinit.sh,
+#   (ELF or symlink init)          argv[0] = that path          target /firmadyne/preInit.sh
+#   rdinit=/firmadyne/preInit.sh   rdinit= is only looked up    init=/firmadyne/hwinit.sh,
+#   (script init, preInit.sh)      in an initramfs: ignored,    target "" = the wrapper tries the
+#                                  default order /sbin/init,    same default order, argv[0] = the
+#                                  /etc/init, /bin/init,        path it runs
+#                                  /bin/sh
+#
+# In general (hwmockInit): init=<X> -> target X; rdinit=<X> -> default order.
+# The replacement is never longer than the value it replaces (no growth of the
+# kernel command line); a shorter original (init=/a) is refused, as is a
+# target that is the wrapper itself (a loop).
+# ---------------------------------------------------------------------------
+
+HWMOCK_ENV = "FIRMAE_HWMOCK"
+HWMOCK_WRAPPER = "/firmadyne/hwinit.sh"
+HWMOCK_INIT = "init=" + HWMOCK_WRAPPER
+HWMOCK_TARGET_FILE = "hwinit.target"     # /firmadyne/hwinit.target: one line, "" = default order
+HWMOCK_IMAGE_FILES = ("hwinit.sh", "libhwmock.so", "hwmock.conf")
+KERNEL_DEFAULT_INITS = ("/sbin/init", "/etc/init", "/bin/init", "/bin/sh")
+# scratch/<IID>/hwmock_enabled: host-side evidence that this image's emulations
+# boot through the wrapper. firmae.hwprofile counts [hwmock] serial records
+# only when it is there (firmae.hwserial.HWMOCK_MARKER, same name): a guest
+# printing such lines on its own cannot fake a "mocked" peripheral.
+# process() removes it first and inferNetwork() writes it for FIRMAE_HWMOCK=1.
+HWMOCK_MARKER = "hwmock_enabled"
+
+
+class HwmockError(RuntimeError):
+    """FIRMAE_HWMOCK is invalid, or the image was not built for it."""
+
+
+def hwmockEnabled(environ=None):
+    """FIRMAE_HWMOCK of the environment: unset, "" or "0" -> False, "1" ->
+    True, anything else -> HwmockError (same rule as firmae/image.py)."""
+    value = (os.environ if environ is None else environ).get(HWMOCK_ENV)
+    if value is None or value in ("", "0"):
+        return False
+    if value == "1":
+        return True
+    raise HwmockError("%s must be 0 or 1, not %r" % (HWMOCK_ENV, value[:40]))
+
+
+def hwmockInit(qemuInitValue):
+    """(kernel init argument, wrapper target) for FIRMAE_HWMOCK=1; see the
+    decision table above. The target is "" for the kernel's default order."""
+    if not isinstance(qemuInitValue, str) or not QEMU_INIT_RE.match(qemuInitValue):
+        raise UnsafeValue("refusing to wrap init %r" % (qemuInitValue,))
+    if qemuInitValue.startswith("rdinit="):
+        target = ""
+    else:
+        target = qemuInitValue[len("init="):]
+        if target == HWMOCK_WRAPPER:
+            raise UnsafeValue("init %r is already the hwmock wrapper" % qemuInitValue)
+    if len(HWMOCK_INIT) > len(qemuInitValue):
+        raise UnsafeValue("%s would make the kernel command line longer than %s"
+                          % (HWMOCK_INIT, qemuInitValue))
+    return HWMOCK_INIT, target
+
+
+def checkHwmockImage(targetDir):
+    """The image must have been built with FIRMAE_HWMOCK=1 (firmae/image.py)."""
+    for name in HWMOCK_IMAGE_FILES:
+        path = firmadyneFile(targetDir, name)
+        if not os.path.isfile(path):
+            raise HwmockError("FIRMAE_HWMOCK=1, but the image has no /firmadyne/%s: build the "
+                              "image again with FIRMAE_HWMOCK=1 (makeImage.sh)" % name)
+
+
+def writeHwmockTarget(targetDir, target):
+    """/firmadyne/hwinit.target of the mounted image (never through a link)."""
+    if target and not re.match(r"/[A-Za-z0-9_./-]+\Z", target):
+        raise UnsafeValue("refusing to put init target %r into the image" % (target,))
+    with openImageFile(firmadyneFile(targetDir, HWMOCK_TARGET_FILE), "wb") as out:
+        out.write(target.encode("ascii") + b"\n")
+
+
 class UnsafeValue(ValueError):
     """A firmware-controlled value that must not reach the emulation (run.sh, emulation.conf)."""
 
@@ -243,12 +346,16 @@ def firmadyneFile(targetDir, name):
 def openImageFile(path, mode):
     """open() that does not follow a symlink in the last component (checked
     before, but O_NOFOLLOW keeps it so) and does not block on a FIFO."""
+    # "wb" without O_TRUNC: truncating happens only after fstat has shown a
+    # regular file (O_TRUNC would act on whatever the guest put there first)
     flags = {"rb": os.O_RDONLY, "ab": os.O_WRONLY | os.O_APPEND | os.O_CREAT,
-             "wb": os.O_WRONLY | os.O_TRUNC | os.O_CREAT}[mode]
+             "wb": os.O_WRONLY | os.O_CREAT}[mode]
     fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise UnsafeImagePath("%s is not a regular file" % path)
+        if mode == "wb":
+            os.ftruncate(fd, 0)
         os.set_blocking(fd, True)
         return os.fdopen(fd, mode)
     except BaseException:
@@ -1296,6 +1403,17 @@ def inferNetwork(iid, arch, endianness, init):
             # trendnet TEW-828DRU_1.0.7.2, etc...
             out.write(b"/firmadyne/busybox sleep 36000\n")
             out.close()
+
+        # FIRMAE_HWMOCK=1: boot through /firmadyne/hwinit.sh, which execs the
+        # init chosen above (decision table at HWMOCK_ENV). The value replaces
+        # qemuInitValue for the initial AND the final emulation.
+        if hwmockEnabled():
+            checkHwmockImage(targetDir)
+            qemuInitValue, hwmockTarget = hwmockInit(qemuInitValue)
+            writeHwmockTarget(targetDir, hwmockTarget)
+            writeStateFile(targetDir + "/" + HWMOCK_MARKER, "1\n", mode=0o644)
+            print("[*] hwmock: %s, wrapper target %s"
+                  % (qemuInitValue, hwmockTarget or "(kernel default order)"))
     finally:
         umountImage(targetDir, loopFile)
 
@@ -1464,6 +1582,8 @@ def process(iid, arch, endianness, makeQemuCmd=False, outfile=None):
     global SCRIPTDIR
     global SCRATCHDIR
 
+    # set again by inferNetwork() only if this run boots through the hwmock wrapper
+    removeStateFile(SCRATCHDIR + "/" + str(iid) + "/" + HWMOCK_MARKER)
     with open(SCRATCHDIR + "/" + str(iid) + "/init") as f:
         inits = f.read().split("\n")[:-1]
     for init in inits:
@@ -1636,6 +1756,7 @@ def main():
 
     if iid is None:
         raise Exception("No image id given (-i)")
+    hwmockEnabled()     # an invalid FIRMAE_HWMOCK stops here, before anything runs
     # `iid` alone was false for image 0: outfile stayed True and open(True)
     # wrote run.sh to file descriptor 1
     if outfile:

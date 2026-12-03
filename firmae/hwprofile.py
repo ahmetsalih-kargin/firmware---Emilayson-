@@ -96,6 +96,14 @@ Status of a peripheral class, in this order of precedence:
                     (EVENT_CLASSES). Without dynamic["modules"] (older
                     hwserial / older profile) the event samples are searched
                     for /dev paths and *.ko names instead;
+  "mocked"          libhwmock logged accesses for the class
+                    (dynamic["hwmock"]["categories"]; only present when the
+                    host enabled hwmock for the run, see _scan_serial) and the
+                    status would otherwise be "referenced" or
+                    "not-referenced": the guest got fake answers -- not
+                    emulation, not "working". "failing", "unsupported" and
+                    "covered" are never replaced by it (the hwmock evidence is
+                    still listed);
   "not-referenced"  no static and no dynamic trace;
   "covered"         referenced, and FirmAE has a known mechanism
                     (nvram -> libnvram, mtd -> nandsim, uart -> QEMU serial);
@@ -935,6 +943,37 @@ def _exec_evidence(ex, exec_refs, notes):
                                                  " (incomplete)" if ex.get("truncated") else ""))
 
 
+MAX_HWMOCK_EVIDENCE = 20          # hwmock device entries turned into evidence (by count)
+_HWMOCK_PATH_RX = re.compile(r"(?:/[A-Za-z0-9_.+-]{1,64}){1,8}\Z")
+
+
+def _hwmock_evidence(hw, mocked, notes):
+    """dynamic["hwmock"] (libhwmock lines) -> mocked[cls] evidence. Only
+    classes of PERIPHERALS with a positive line count; device paths are
+    re-validated (the profile may come from an older or edited file)."""
+    if not hw:
+        return
+    for cls, n in _dict(hw, "categories").items():
+        if cls in mocked and _int(n):
+            mocked[cls].append(((0, -_int(n), ""), "hwmock: %d accesses answered by libhwmock" % _int(n)))
+    devs = []
+    for path, info in _dict(hw, "devices").items():
+        if not (isinstance(path, str) and _HWMOCK_PATH_RX.match(path)) \
+                or any(c in (".", "..") for c in path.split("/")[1:]):
+            continue
+        cls = info.get("category") if isinstance(info, dict) else None
+        n = _int(info.get("count")) if isinstance(info, dict) else 0
+        if cls in mocked and mocked[cls] and n:
+            devs.append((-n, path, cls))
+    for n, path, cls in sorted(devs)[:MAX_HWMOCK_EVIDENCE]:
+        mocked[cls].append(((1, n, path), "hwmock %s x%d" % (path, -n)))
+    ev = _dict(hw, "events")
+    notes.append("dynamic hwmock: %d [hwmock] lines (open=%d ioctl=%d read=%d)%s; 'mocked' means "
+                 "libhwmock answered with fake data, not that the peripheral is emulated" % (
+                     _int(hw.get("lines")), _int(ev.get("open")), _int(ev.get("ioctl")),
+                     _int(ev.get("read")), " (incomplete)" if hw.get("truncated") else ""))
+
+
 def build_profile(static, dynamic=None):
     """The full profile: schema, static, dynamic, peripherals, notes."""
     static = _clean(static) if isinstance(static, dict) else {}
@@ -942,7 +981,9 @@ def build_profile(static, dynamic=None):
     refs = {c: [] for c in PERIPHERALS}      # (sort key, text)
     fails = {c: [] for c in PERIPHERALS}
     exec_refs = {c: [] for c in PERIPHERALS}  # analyze-mode command lines only
+    mocked = {c: [] for c in PERIPHERALS}     # libhwmock lines (FIRMAE_HWMOCK=1) only
     notes = [NOTE_IOCTL]
+    unattributed = []                         # device/module events that name no class
 
     for section in ("device_paths", "sys_proc_paths"):
         for path, entry in _dict(static, section).items():
@@ -994,6 +1035,12 @@ def build_profile(static, dynamic=None):
             else:
                 refs[cls].append(((4, 0, name), "runtime module %s (no errors)" % name))
         _exec_evidence(_dict(dynamic, "exec"), exec_refs, notes)
+        _hwmock_evidence(_dict(dynamic, "hwmock"), mocked, notes)
+        ignored = _int(dynamic.get("hwmock_ignored"))
+        if ignored:
+            notes.append("dynamic: %d [hwmock] records ignored: hwmock was not enabled by the host "
+                         "for this run (no %s marker), so the guest printed them" % (
+                             ignored, "scratch/IID/hwmock_enabled"))
         events = _dict(dynamic, "events")
         for kind in sorted(events):
             ev = events[kind]
@@ -1025,6 +1072,16 @@ def build_profile(static, dynamic=None):
                         classified = True
             if not classified:
                 notes.append("dynamic: %s x%d%s" % (kind, count, first))
+                if kind in EVENTS_WITH_PATHS:
+                    unattributed.append("%s x%d" % (kind, count))
+            elif kind in ("device_open_failed", "no_such_device"):
+                # some lines of the kind named a device; samples that name none
+                # ("Error in opening the device.") belong to no class: say so
+                bare = [s for s in samples if not any(True for _ in _paths_in(s))]
+                if bare:
+                    notes.append("dynamic: %s: %d of the first %d samples name no device (no class): %s"
+                                 % (kind, len(bare), len(samples), sanitize(bare[0], 100)))
+                    unattributed.append("%s (%d samples without a device)" % (kind, len(bare)))
 
     peripherals = {}
     for cls in PERIPHERALS:
@@ -1039,13 +1096,19 @@ def build_profile(static, dynamic=None):
             status = "unsupported" if status_if_ref == "unsupported" else "referenced"
         else:
             status = "not-referenced"
-        items = ([t for _, t in sorted(set(fails[cls]))] + [t for _, t in sorted(set(refs[cls]))]
-                 + [t for _, t in sorted(set(exec_refs[cls]))])
+        # "mocked" only replaces "referenced" / "not-referenced": "failing" and
+        # "unsupported" (loud) and "covered" (a real FirmAE mechanism) stay
+        if mocked[cls] and status in ("referenced", "not-referenced"):
+            status = "mocked"
+        items = ([t for _, t in sorted(set(fails[cls]))] + [t for _, t in sorted(set(mocked[cls]))]
+                 + [t for _, t in sorted(set(refs[cls]))] + [t for _, t in sorted(set(exec_refs[cls]))])
         evidence = items[:MAX_EVIDENCE]
         if len(items) > MAX_EVIDENCE:
             evidence.append("... and %d more" % (len(items) - MAX_EVIDENCE))
         if mechanism and status != "not-referenced":
             evidence.append("firmae: %s" % mechanism)
+        if status == "mocked":
+            evidence.append("firmae: libhwmock (LD_PRELOAD, fake answers; not emulation)")
         peripherals[cls] = {"status": status, "evidence": [sanitize(e) for e in evidence]}
 
     if static.get("truncated"):
@@ -1054,10 +1117,18 @@ def build_profile(static, dynamic=None):
     if dynamic is None:
         notes.append("no dynamic data (no serial log scanned): statuses rest on the rootfs only")
     for status, text in (("unsupported", "UNSUPPORTED (referenced, FirmAE has no emulation for it): %s"),
-                         ("failing", "FAILING at runtime: %s")):
+                         ("failing", "FAILING at runtime: %s"),
+                         ("mocked", "MOCKED by libhwmock (fake answers, not emulation): %s")):
         hit = [c for c in PERIPHERALS if peripherals[c]["status"] == status]
         if hit:
             notes.append(text % ", ".join(hit))
+        if hit and status == "mocked" and unattributed:
+            # precedence: an error attributed to a class (its /dev path, module
+            # or class event) makes it "failing" even when libhwmock answered
+            # other accesses; errors that name no device count against no class
+            notes.append("mocked despite unattributed device errors (%s): those lines name no "
+                         "device or module, so they count against no class; an attributed error "
+                         "would have made the class 'failing'" % ", ".join(unattributed))
     if any(peripherals[c]["status"] == "referenced" for c in ("gpio", "watchdog")):
         notes.append("gpio/watchdog: the FirmAE kernel's devfs stubs accept open/ioctl on /dev/gpio, "
                      "/dev/watchdog and /dev/wdt without real data; 'referenced' is not 'working'")
@@ -1241,14 +1312,24 @@ def _scan_serial(paths, deadline=None):
         from firmae.hwserial import scan_serial_logs
     except Exception as e:      # ImportError, or a broken module
         return None, ["hwserial unavailable (%s: %s); dynamic section empty" % (type(e).__name__, e)]
+    paths = list(paths)
+    # [hwmock] records count only when the HOST enabled libhwmock for the run
+    # that wrote every one of these logs (marker next to each log; see
+    # firmae.hwserial "libhwmock trace"); never on the guest's word
+    try:
+        from firmae.hwserial import hwmock_marker_present
+        hwmock = bool(paths) and all(hwmock_marker_present(p) for p in paths)
+    except Exception:
+        hwmock = False
+    kw = {"hwmock": True} if hwmock else {}
     try:
         if deadline is None:
-            dynamic = scan_serial_logs(list(paths))
+            dynamic = scan_serial_logs(paths, **kw)
         else:
             try:
-                dynamic = scan_serial_logs(list(paths), deadline=deadline)
+                dynamic = scan_serial_logs(paths, deadline=deadline, **kw)
             except TypeError:   # older hwserial without the keyword
-                dynamic = scan_serial_logs(list(paths))
+                dynamic = scan_serial_logs(paths)
     except Exception as e:
         return None, ["serial log scan failed (%s: %s); dynamic section empty" % (type(e).__name__, e)]
     if not isinstance(dynamic, dict):

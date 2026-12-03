@@ -232,6 +232,115 @@ def test_database_settings_are_passed_by_name(dh, monkeypatch, env, expected):
     assert all(v not in run for v in env.values())
 
 
+# ---------------------------------------------------------- libhwmock (FIRMAE_HWMOCK, opt-in)
+
+def hwmock_run(dh, monkeypatch, hwmock, conf=None, built=True):
+    helper, calls, root = dh
+    for name in ("FIRMAE_HWMOCK", "FIRMAE_HWMOCK_CONF", "FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT"):
+        monkeypatch.delenv(name, raising=False)
+    if hwmock is not None:
+        monkeypatch.setenv("FIRMAE_HWMOCK", hwmock)
+    if conf is not None:
+        monkeypatch.setenv("FIRMAE_HWMOCK_CONF", str(conf))
+    if built:
+        (root / "binaries").mkdir(exist_ok=True)
+        (root / "binaries" / "libhwmock.so.mipsel").write_bytes(b"\x7fELF")
+    helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
+    return calls, root
+
+
+@pytest.mark.parametrize("value", [None, "", "0"])
+def test_hwmock_off_changes_nothing(dh, monkeypatch, value):
+    calls, _ = hwmock_run(dh, monkeypatch, value, built=False)
+    assert "-e" not in calls[0]
+
+
+def test_hwmock_on_is_passed_by_name(dh, monkeypatch):
+    calls, _ = hwmock_run(dh, monkeypatch, "1")
+    run = calls[0]
+    assert run[4:6] == ["-e", "FIRMAE_HWMOCK"] and "FIRMAE_HWMOCK_CONF" not in " ".join(run)
+
+
+def test_hwmock_conf_inside_the_repo_becomes_the_container_path(dh, monkeypatch):
+    helper, _, root = dh
+    (root / "conf").mkdir()
+    (root / "conf" / "my.conf").write_text("/dev/watchdog* watchdog\n")
+    calls, _ = hwmock_run(dh, monkeypatch, "1", conf=root / "conf" / "my.conf")
+    run = calls[0]
+    assert run[4:8] == ["-e", "FIRMAE_HWMOCK", "-e", "FIRMAE_HWMOCK_CONF=/work/FirmAE/conf/my.conf"]
+    assert run.index("fcore") > 7 and all(isinstance(a, str) for a in run)
+
+
+def test_hwmock_conf_is_ignored_when_hwmock_is_off(dh, monkeypatch, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("o") / "x.conf"
+    outside.write_text("")
+    calls, _ = hwmock_run(dh, monkeypatch, None, conf=outside, built=False)
+    assert "-e" not in calls[0]
+
+
+@pytest.mark.parametrize("value", ["2", "yes", "true", "1 ", "01"])
+def test_hwmock_invalid_value_is_refused_before_a_container_starts(dh, monkeypatch, value):
+    helper, calls, _ = dh
+    mod = _mod(helper)
+    with pytest.raises(mod["DockerSetupError"], match="FIRMAE_HWMOCK must be 0 or 1"):
+        hwmock_run(dh, monkeypatch, value)
+    assert not [c for c in calls if c[:2] == ["docker", "run"]]
+
+
+def test_hwmock_without_the_built_library_gives_the_build_hint(dh, monkeypatch):
+    helper, calls, _ = dh
+    mod = _mod(helper)
+    with pytest.raises(mod["DockerSetupError"], match=r"make -C sources/libhwmock install"):
+        hwmock_run(dh, monkeypatch, "1", built=False)
+    assert not [c for c in calls if c[:2] == ["docker", "run"]]
+
+
+def test_hwmock_conf_outside_the_repo_is_refused(dh, monkeypatch, tmp_path_factory):
+    helper, calls, _ = dh
+    mod = _mod(helper)
+    outside = tmp_path_factory.mktemp("o") / "x.conf"
+    outside.write_text("/dev/watchdog* watchdog\n")
+    with pytest.raises(mod["DockerSetupError"], match="outside the FirmAE directory"):
+        hwmock_run(dh, monkeypatch, "1", conf=outside)
+    assert not [c for c in calls if c[:2] == ["docker", "run"]]
+
+
+def test_hwmock_conf_symlink_out_of_the_repo_and_dotdot_are_refused(dh, monkeypatch, tmp_path_factory):
+    helper, _, root = dh
+    mod = _mod(helper)
+    outside = tmp_path_factory.mktemp("o") / "x.conf"
+    outside.write_text("")
+    try:
+        (root / "link.conf").symlink_to(outside)
+    except OSError:
+        pytest.skip("no symlinks")
+    for conf in (root / "link.conf", str(root) + "/../" + outside.parent.name + "/x.conf"):
+        with pytest.raises(mod["DockerSetupError"], match="outside"):
+            hwmock_run(dh, monkeypatch, "1", conf=conf)
+
+
+def test_hwmock_conf_must_be_a_file(dh, monkeypatch):
+    helper, _, root = dh
+    mod = _mod(helper)
+    (root / "d").mkdir()
+    with pytest.raises(mod["DockerSetupError"], match="not a regular file"):
+        hwmock_run(dh, monkeypatch, "1", conf=root / "d")
+    with pytest.raises(mod["DockerSetupError"]):
+        hwmock_run(dh, monkeypatch, "1", conf=root / "missing.conf")
+
+
+def test_hwmock_setting_error_stops_main_before_any_container(dh, monkeypatch, repo_root):
+    helper, calls, root = dh
+    mod = _mod(helper)
+    monkeypatch.setenv("FIRMAE_HWMOCK", "2")
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(mod["sys"], "argv", ["docker-helper.py", "-ec", "b", "/fw/x.bin"])
+    with pytest.raises(SystemExit) as e:
+        mod["main"]()
+    assert e.value.code == 1
+    assert not [c for c in calls if c[:2] == ["docker", "run"]]
+
+
 # ---------------------------------------------------------- pipeline that ends without a result
 
 def test_check_result_stops_when_the_pipeline_ended_without_a_result(dh, monkeypatch):

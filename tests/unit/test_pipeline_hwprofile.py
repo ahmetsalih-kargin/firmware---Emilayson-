@@ -451,6 +451,15 @@ def test_summary_shows_unsupported_and_failing_first(hw, monkeypatch, tmp_path):
                                        "watchdog=referenced wlan=not-referenced (")
 
 
+def test_summary_shows_mocked_classes(hw, monkeypatch, tmp_path):
+    prof = {"peripherals": {k: {"status": s} for k, s in
+                            [("gpio", "covered"), ("watchdog", "mocked"), ("nvram", "failing")]}}
+    monkeypatch.setenv("STUB_HW_WRITE", profile_source(tmp_path, prof))
+    _, out, _ = run(hw)
+    assert hw_lines(out) == ["[hw] nvram=failing gpio=covered watchdog=mocked "
+                             "(scratch/%s/hw_profile.json)" % IID]
+
+
 def test_summary_prints_only_known_keys_and_values(hw, monkeypatch, tmp_path):
     esc = "\x1b[31mPWNED\x1b[0m"
     prof = {"schema": esc, "notes": [esc],

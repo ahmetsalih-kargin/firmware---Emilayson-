@@ -33,7 +33,8 @@ def write(tmp_path, name, data):
     ("hw_module.log", "module_load_failed", 1),
     ("hw_mtd.log", "mtd_error", 2),
     ("hw_segv.log", "segfault", 1),
-    ("hw_watchdog.log", "watchdog_error", 2),
+    # "Error in opening the device" names no device: no watchdog_error any more
+    ("hw_watchdog.log", "device_open_failed", 2),
     ("hw_gpio.log", "gpio_error", 2),
     ("hw_panic.log", "kernel_panic", 1),
     ("hw_open.log", "device_open_failed", 1),
@@ -105,7 +106,8 @@ def test_sanitization_ansi_nul_invalid_utf8():
     for s in res["events"]["no_such_device"]["samples"]:
         assert all(0x20 <= ord(ch) <= 0x7e for ch in s)
     res = scan_serial_log(fx("hw_watchdog.log"))
-    for s in res["events"]["watchdog_error"]["samples"]:
+    assert res["events"]["device_open_failed"]["samples"]
+    for s in res["events"]["device_open_failed"]["samples"]:
         assert "\x1b" not in s and "[1;" not in s and "\r" not in s
 
 

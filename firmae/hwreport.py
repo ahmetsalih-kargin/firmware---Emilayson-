@@ -8,7 +8,9 @@ reports, per firmware and in total, which peripherals are not-referenced /
 referenced / failing / covered / unsupported, and how that relates to the
 emulation outcome (web reachable or not). `unsupported` (the firmware references
 the peripheral, FirmAE has no emulation for it) and `failing` are listed by name
-and never counted as success; `referenced` means "seen", not "works". Nothing is
+and never counted as success; `referenced` means "seen", not "works". `mocked`
+(FIRMAE_HWMOCK=1: libhwmock gave the guest fake answers) is not a success either;
+its column and list appear only when some profile has it. Nothing is
 run or changed: it is a read-only scan, exit status 0 even when some profiles are
 missing or broken (2 only for usage errors or an unreadable scratch root).
 
@@ -47,6 +49,11 @@ STATUSES = ("not-referenced", "referenced", "failing", "covered", "unsupported")
 EXTRA_STATUSES = ("missing", "invalid")      # no profile / unusable profile or entry
 ALL_STATUSES = STATUSES + EXTRA_STATUSES
 LOUD = ("unsupported", "failing")
+# libhwmock (FIRMAE_HWMOCK=1, firmae.hwprofile): the class got fake answers. Not a
+# success either. Counted, listed and shown as a column ONLY when some profile has
+# it, so a report without mocked classes is byte-for-byte what it was before.
+MOCKED = "mocked"
+KNOWN_STATUSES = STATUSES + (MOCKED,)
 ARCHS = ("armel", "mipseb", "mipsel")        # firmae.config.VALID_ARCHS
 ARCH_VALUES = ARCHS + ("other", "missing")
 BOOL_FILES = ("result", "ping", "web")
@@ -134,7 +141,7 @@ def _peripherals(state, raw):
             out[kind] = "missing"
             continue
         status = entry.get("status") if isinstance(entry, dict) else None
-        out[kind] = status if isinstance(status, str) and status in STATUSES else "invalid"
+        out[kind] = status if isinstance(status, str) and status in KNOWN_STATUSES else "invalid"
     return "ok", isinstance(data.get("dynamic"), dict), out
 
 
@@ -218,7 +225,10 @@ def scan(scratch):
 
 def aggregate(rows, info=None):
     """Counts and lists, in a fixed key order (the JSON output is byte-for-byte stable)."""
-    status = {k: dict.fromkeys(ALL_STATUSES, 0) for k in PERIPHERALS}
+    any_mocked = any(r["peripherals"][k] == MOCKED for r in rows for k in PERIPHERALS)
+    columns = (STATUSES + (MOCKED,) + EXTRA_STATUSES) if any_mocked else ALL_STATUSES
+    status = {k: dict.fromkeys(columns, 0) for k in PERIPHERALS}
+    mocked = []
     cross = {k: {s: {"web_true": 0, "web_false": 0} for s in LOUD} for k in PERIPHERALS}
     by_arch = dict.fromkeys(ARCH_VALUES, 0)
     by_profile = dict.fromkeys(PROFILE_STATES, 0)
@@ -240,6 +250,10 @@ def aggregate(rows, info=None):
             if hit[s]:
                 lists[s].append({"iid": row["iid"], "brand": row["brand"], "name": row["name"],
                                  "web": row["web"], "peripherals": hit[s]})
+        hit_mocked = [k for k in PERIPHERALS if row["peripherals"][k] == MOCKED]
+        if hit_mocked:
+            mocked.append({"iid": row["iid"], "brand": row["brand"], "name": row["name"],
+                           "web": row["web"], "peripherals": hit_mocked})
     out = {"total": len(rows),
            "profile": by_profile,
            "without_profile": by_profile["missing"],
@@ -249,6 +263,8 @@ def aggregate(rows, info=None):
            "web_crosstab": cross,
            "unsupported_firmware": lists["unsupported"],
            "failing_firmware": lists["failing"]}
+    if any_mocked:
+        out["mocked_firmware"] = mocked
     out["scan"] = dict(info or {})
     return out
 
@@ -342,9 +358,15 @@ def render_md(report):
     L += _fw_list(agg["unsupported_firmware"], "None.")
     L += ["## Firmware with a FAILING peripheral", ""]
     L += _fw_list(agg["failing_firmware"], "None.")
+    if "mocked_firmware" in agg:
+        L += ["## Firmware with a MOCKED peripheral", "",
+              "libhwmock (FIRMAE_HWMOCK=1) answered the accesses with fake data. Not emulation, "
+              "not a success even when web=true.", ""]
+        L += _fw_list(agg["mocked_firmware"], "None.")
     L += ["## Peripheral by status", ""]
-    L += _table(["peripheral"] + list(ALL_STATUSES),
-                [[k] + [agg["peripheral_status"][k][s] for s in ALL_STATUSES] for k in PERIPHERALS])
+    columns = list(agg["peripheral_status"][PERIPHERALS[0]])
+    L += _table(["peripheral"] + columns,
+                [[k] + [agg["peripheral_status"][k][s] for s in columns] for k in PERIPHERALS])
     L += ["", "## Emulation outcome (web) of firmware with a loud status", ""]
     body = []
     for k in PERIPHERALS:

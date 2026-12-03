@@ -54,6 +54,51 @@ def apparmor_flags(daemon_apparmor, privileged, setting):
         "for the old --privileged mode (much weaker); see SECURITY.md S7.")
 
 
+HWMOCK_BUILD = "make -C sources/libhwmock install"
+CONTAINER_ROOT = "/work/FirmAE"       # where the repo is mounted in the container
+
+
+def hwmock_env_args(firmae_root, environ=None):
+    """`docker run` -e arguments for libhwmock (opt-in), checked on the host.
+    FIRMAE_HWMOCK: unset, "" or "0" -> nothing is passed; "1" -> passed by name
+    (same rule as firmae/image.py), anything else is an error. With "1",
+    binaries/libhwmock.so.<arch> must exist in the mounted repo, and
+    FIRMAE_HWMOCK_CONF must be a file inside that repo (nothing else is
+    mounted): the container gets its path under /work/FirmAE."""
+    environ = os.environ if environ is None else environ
+    value = environ.get("FIRMAE_HWMOCK")
+    if value is None or value in ("", "0"):
+        return []
+    if value != "1":
+        raise DockerSetupError("FIRMAE_HWMOCK must be 0 or 1, not %r" % value[:40])
+    binaries = os.path.join(firmae_root, "binaries")
+    try:
+        built = any(n.startswith("libhwmock.so.") for n in os.listdir(binaries))
+    except OSError:
+        built = False
+    if not built:
+        raise DockerSetupError("FIRMAE_HWMOCK=1 needs binaries/libhwmock.so.<arch> in %s, "
+                               "which does not exist: build it with `%s`"
+                               % (firmae_root, HWMOCK_BUILD))
+    args = ["-e", "FIRMAE_HWMOCK"]
+    conf = environ.get("FIRMAE_HWMOCK_CONF")
+    if conf:
+        root = os.path.realpath(firmae_root)
+        real = os.path.realpath(conf)
+        try:
+            rel = os.path.relpath(real, root)
+        except ValueError:                      # another drive (Windows)
+            rel = os.pardir
+        if rel == os.curdir or rel == os.pardir or rel.startswith(os.pardir + os.sep):
+            raise DockerSetupError("FIRMAE_HWMOCK_CONF=%s is outside the FirmAE directory %s; "
+                                   "only that directory is mounted into the container, so put "
+                                   "the file there" % (conf, root))
+        if not os.path.isfile(real):
+            raise DockerSetupError("FIRMAE_HWMOCK_CONF=%s is not a regular file" % conf)
+        args += ["-e", "FIRMAE_HWMOCK_CONF=%s/%s" % (CONTAINER_ROOT, rel.replace(os.sep, "/"))]
+    return args
+
+
 class docker_helper:
     def __init__(self, firmae_root, remove_image=False):
         self.firmae_root = firmae_root
@@ -169,6 +214,7 @@ class docker_helper:
         for name in self.PASSED_ENV:
             if name in os.environ:
                 env_args += ["-e", name]
+        env_args += hwmock_env_args(self.firmae_root)     # DockerSetupError: no container yet
         sp.check_output(self.run_argv(env_args, firmware_root, docker_name))
         logging.info("[*] {} emulation start!".format(docker_name))
         time.sleep(5)
@@ -399,6 +445,13 @@ def main():
 
     firmae_root=os.path.abspath('.')
     dh = docker_helper(firmae_root, remove_image=False)
+
+    if sys.argv[1] in ['-ec', '-ea', '-er', '-ed']:
+        try:
+            hwmock_env_args(firmae_root)      # a bad setting stops here, before any container
+        except DockerSetupError as e:
+            logging.error("[-] %s", e)
+            exit(1)
 
     if sys.argv[1] in ['-ec', '-ea']:
         if len(sys.argv) < 4:

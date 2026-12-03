@@ -116,6 +116,38 @@ ETC_OFF_EDITS = (
 )
 GUEST_SCRIPTS = ("preInit.sh", "network.sh", "run_service.sh")
 
+# libhwmock (opt-in): FIRMAE_HWMOCK=1 in the environment installs the preload
+# library, its table and the init wrapper into /firmadyne/ (makeNetwork.py then
+# boots through the wrapper; decision table there, at HWMOCK_ENV). Unset, ""
+# or "0": nothing of it is installed, the image is what it always was.
+HWMOCK_ENV = "FIRMAE_HWMOCK"
+HWMOCK_CONF_ENV = "FIRMAE_HWMOCK_CONF"
+HWMOCK_LIB = "libhwmock.so"           # host: binaries/libhwmock.so.<arch>
+HWMOCK_WRAPPER = "hwinit.sh"          # host: scripts/hwinit.sh
+HWMOCK_CONF = "hwmock.conf"
+HWMOCK_CONF_MAX = 8 * 1024
+HWMOCK_KINDS = ("watchdog", "gpio", "i2c", "spi", "null")
+# limits of the library's parser (sources/libhwmock/README.md): it would skip
+# such lines silently, so they are refused here
+HWMOCK_MAX_RULES = 32
+HWMOCK_MAX_PATTERN = 128
+HWMOCK_MAX_LINE = 256
+HWMOCK_BUILD = "make -C sources/libhwmock install"   # sources/libhwmock/README.md
+# Only watchdog is verified on real firmware; gpio/i2c/spi stay examples.
+HWMOCK_DEFAULT_CONF = b"""\
+# FirmAE libhwmock table (/firmadyne/hwmock.conf), written by firmae/image.py.
+# One rule per line: <path-pattern> <kind> [key=value ...]
+# The pattern is an exact path or ends in '*' (prefix). Kinds: watchdog gpio i2c spi null.
+# Replace this table with FIRMAE_HWMOCK_CONF=<file> when building the image.
+/dev/watchdog* watchdog
+/dev/wdt* watchdog
+/dev/misc/watchdog watchdog
+# Not verified yet, examples only:
+# /dev/gpio* gpio
+# /dev/i2c-* i2c
+# /dev/spidev* spi
+"""
+
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 
@@ -627,8 +659,10 @@ def install_injection_checker(root, src):
         install(fd, "a", src, umask, "/bin/a", executable=True)
 
 
-def setup_firmadyne(root, binaries_list, script_dir, firmae_etc):
-    """The "Setting up FIRMADYNE" block of the old script, step by step."""
+def setup_firmadyne(root, binaries_list, script_dir, firmae_etc, hwmock=None):
+    """The "Setting up FIRMADYNE" block of the old script, step by step.
+    hwmock: None (FIRMAE_HWMOCK off: nothing else is done) or what
+    hwmock_setup() returned."""
     umask = current_umask()
     with image_dir(root, "/firmadyne") as fd:
         for name, path in binaries_list:
@@ -643,6 +677,171 @@ def setup_firmadyne(root, binaries_list, script_dir, firmae_etc):
         if not firmae_etc:
             for name, edits in ETC_OFF_EDITS:
                 edit_file(fd, name, edits, "/firmadyne/" + name)
+    if hwmock is not None:
+        install_hwmock(root, hwmock, script_dir, firmae_etc)
+
+
+# ---------------------------------------------------------------- libhwmock (opt-in)
+
+def hwmock_enabled(environ=None):
+    """FIRMAE_HWMOCK: unset, "" or "0" -> False, "1" -> True, anything else is
+    an error (same rule as hwmockEnabled in scripts/makeNetwork.py)."""
+    value = (os.environ if environ is None else environ).get(HWMOCK_ENV)
+    if value is None or value in ("", "0"):
+        return False
+    if value == "1":
+        return True
+    raise ImageError("Error: %s must be 0 or 1, not %r" % (HWMOCK_ENV, value[:40]))
+
+
+_HWMOCK_BLANKS = (" ", "\t", "\r")       # is_space() of the library: '\r' is a blank
+
+
+def _hwmock_fields(line):
+    """The tokens of a line as libhwmock's parse_line() sees them: separated
+    by blanks (space, tab, CR), a token starting with '#' ends the line."""
+    out = []
+    for tok in line.replace("\t", " ").replace("\r", " ").split(" "):
+        if not tok:
+            continue
+        if tok.startswith("#"):
+            break
+        out.append(tok)
+    return out
+
+
+def _hwmock_num(text):
+    """parse_num() of libhwmock: 0x + 1..8 hex digits, or 1..9 decimal digits.
+    None when the library would reject it."""
+    if len(text) > 2 and text[:2] in ("0x", "0X"):
+        digits = text[2:]
+        if len(digits) > 8 or any(c not in "0123456789abcdefABCDEF" for c in digits):
+            return None
+        return int(digits, 16)
+    if not 1 <= len(text) <= 9 or any(c not in "0123456789" for c in text):
+        return None
+    return int(text)
+
+
+def hwmock_rule_problem(fields):
+    """Why libhwmock's parse_line() would drop this (non-empty) rule, or None.
+    Mirrors sources/libhwmock/hwmock.c: pattern starts with '/', a trailing
+    '*' is a prefix, no other '*', length (without that '*') < PAT_MAX; a
+    known kind; then key=value tokens with a non-empty key and value, the
+    value a number of parse_num(), fill 0..255, timeout 1..65535, value any
+    32-bit number; unknown keys are ignored but their value must still be a
+    number."""
+    pattern = fields[0]
+    if not pattern.startswith("/"):
+        return "the path pattern must start with '/'"
+    body = pattern[:-1] if pattern.endswith("*") else pattern
+    if "*" in body:
+        return "'*' is only allowed at the end of the pattern"
+    if len(body) >= HWMOCK_MAX_PATTERN:
+        return "the pattern is %d characters or longer" % HWMOCK_MAX_PATTERN
+    if len(fields) < 2:
+        return "no kind"
+    if fields[1] not in HWMOCK_KINDS:
+        return "unknown kind %r (%s)" % (fields[1][:20], " ".join(HWMOCK_KINDS))
+    for tok in fields[2:]:
+        key, eq, value = tok.partition("=")
+        if not eq or not key or not value:
+            return "%r is not key=value" % tok[:40]
+        v = _hwmock_num(value)
+        if v is None:
+            return "%r: the value must be 1-9 decimal digits or 0x and 1-8 hex digits" % tok[:40]
+        if key == "fill" and v > 0xff:
+            return "fill must be 0..255"
+        if key == "timeout" and not 1 <= v <= 0xffff:
+            return "timeout must be 1..65535"
+    return None
+
+
+def check_hwmock_conf(data, shown):
+    """A table for libhwmock that the library reads exactly as written: no
+    rule may be one it would drop silently. At most HWMOCK_CONF_MAX bytes of
+    printable ASCII (tab, CR, LF allowed); lines end at LF only (CR is a
+    blank, as in the library); every line with a rule is shorter than
+    HWMOCK_MAX_LINE (the library skips longer lines), the rule passes
+    hwmock_rule_problem(), at most HWMOCK_MAX_RULES rules; a file of exactly
+    HWMOCK_CONF_MAX bytes must end in LF (the library drops a last line that
+    the read limit may have cut). Returns data unchanged."""
+    if len(data) > HWMOCK_CONF_MAX:
+        raise ImageError("Error: %s is larger than %d bytes" % (shown, HWMOCK_CONF_MAX))
+    if any(not (0x20 <= b < 0x7f or b in (0x09, 0x0a, 0x0d)) for b in data):
+        raise ImageError("Error: %s is not a plain ASCII text file" % shown)
+    lines = data.decode("ascii").split("\n")
+    complete = data.endswith(b"\n") or len(data) < HWMOCK_CONF_MAX
+    rules = 0
+    for no, line in enumerate(lines, 1):
+        fields = _hwmock_fields(line)
+        if not fields:
+            continue
+        rules += 1
+        why = hwmock_rule_problem(fields)
+        if why is None and len(line) >= HWMOCK_MAX_LINE:
+            why = "the line is %d characters or longer" % HWMOCK_MAX_LINE
+        if why is None and no == len(lines) and not complete:
+            why = "the last line may be cut at the %d-byte limit; end the file with a newline" \
+                  % HWMOCK_CONF_MAX
+        if why is not None:
+            raise ImageError("Error: %s line %d: %s (libhwmock would ignore this rule; "
+                             "format '<path-pattern> <%s> [key=value ...]')"
+                             % (shown, no, why, "|".join(HWMOCK_KINDS)))
+    if rules > HWMOCK_MAX_RULES:
+        raise ImageError("Error: %s has %d rules; libhwmock uses at most %d"
+                         % (shown, rules, HWMOCK_MAX_RULES))
+    return data
+
+
+def read_hwmock_conf(path):
+    """The user's table (FIRMAE_HWMOCK_CONF): a regular file, read once (no
+    second open that could see another file), checked by check_hwmock_conf."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as e:
+        raise ImageError("Error: %s=%s: %s" % (HWMOCK_CONF_ENV, path, e.strerror))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ImageError("Error: %s=%s is not a regular file" % (HWMOCK_CONF_ENV, path))
+        data = os.read(fd, HWMOCK_CONF_MAX + 1)
+    finally:
+        os.close(fd)
+    return check_hwmock_conf(data, "%s=%s" % (HWMOCK_CONF_ENV, path))
+
+
+def hwmock_setup(firmae_dir, arch, script_dir, environ=None):
+    """None when FIRMAE_HWMOCK is off; otherwise (library path, table bytes),
+    checked before anything is built."""
+    environ = os.environ if environ is None else environ
+    if not hwmock_enabled(environ):
+        return None
+    lib = os.path.join(firmae_dir, "binaries", "%s.%s" % (HWMOCK_LIB, arch))
+    if not os.path.isfile(lib):
+        raise ImageError("Error: %s=1 needs %s, which does not exist: build it with `%s` "
+                         "(see sources/libhwmock/README.md)" % (HWMOCK_ENV, lib, HWMOCK_BUILD))
+    wrapper = os.path.join(script_dir, HWMOCK_WRAPPER)
+    if not os.path.isfile(wrapper):
+        raise ImageError("Error: %s=1 needs %s, which does not exist" % (HWMOCK_ENV, wrapper))
+    conf_path = environ.get(HWMOCK_CONF_ENV)
+    conf = read_hwmock_conf(conf_path) if conf_path else HWMOCK_DEFAULT_CONF
+    return lib, conf
+
+
+def install_hwmock(root, hwmock, script_dir, firmae_etc):
+    """/firmadyne/libhwmock.so, /firmadyne/hwinit.sh (0755) and
+    /firmadyne/hwmock.conf, each a fresh file (create_file: nothing is written
+    through a link the firmware planted). With FIRMAE_ETC=false the wrapper's
+    interpreter becomes /bin/sh, as for preInit.sh."""
+    lib, conf = hwmock
+    umask = current_umask()
+    with image_dir(root, "/firmadyne") as fd:
+        install(fd, HWMOCK_LIB, lib, umask, "/firmadyne/" + HWMOCK_LIB, executable=True)
+        create_file(fd, HWMOCK_WRAPPER, "/firmadyne/" + HWMOCK_WRAPPER,
+                    src=os.path.join(script_dir, HWMOCK_WRAPPER), mode=0o755)
+        create_file(fd, HWMOCK_CONF, "/firmadyne/" + HWMOCK_CONF, data=conf, mode=0o644)
+        if not firmae_etc:
+            edit_file(fd, HWMOCK_WRAPPER, (_FIRMADYNE_SH,), "/firmadyne/" + HWMOCK_WRAPPER)
 
 
 # ---------------------------------------------------------------- the flow
@@ -664,6 +863,7 @@ def build(cfg, iid, arch, root):
     """Everything makeImage.sh did after its argument and root checks."""
     firmae_etc = as_bool("FIRMAE_ETC", cfg.FIRMAE_ETC)
     as_bool("FIRMAE_BOOT", cfg.FIRMAE_BOOT)
+    hwmock_on = hwmock_enabled()        # an invalid FIRMAE_HWMOCK stops here
     say("----Running----")
     work_dir = "%s/%s" % (cfg.SCRATCH_DIR, iid)             # get_scratch
     image = work_dir + "/image.raw"                         # get_fs
@@ -672,6 +872,9 @@ def build(cfg, iid, arch, root):
     # get_binary ran only at "Setting up FIRMADYNE"; an invalid architecture
     # now fails before anything is built (same exit 1, same message)
     bins = binaries(root, arch)
+    # FIRMAE_HWMOCK=1: library, wrapper and table are checked before anything is built
+    hwmock = (hwmock_setup(getattr(cfg, "FIRMAE_DIR", root), arch, script_dir)
+              if hwmock_on else None)
 
     say("----Copying Filesystem Tarball----")
     os.makedirs(work_dir, exist_ok=True)
@@ -747,7 +950,7 @@ def build(cfg, iid, arch, root):
         remove_top(mountpoint, "busybox")
 
         say("----Setting up FIRMADYNE----")
-        setup_firmadyne(mountpoint, bins, script_dir, firmae_etc)
+        setup_firmadyne(mountpoint, bins, script_dir, firmae_etc, hwmock)
 
         say("----Unmounting QEMU Image----")
         sync()

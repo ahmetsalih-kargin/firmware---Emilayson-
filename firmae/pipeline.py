@@ -60,6 +60,10 @@ HW_SUMMARY_MAX_BYTES = 8 << 20  # the CLI limits the profile to 2 MiB; this is o
 # a tool that read untrusted firmware, so nothing else from it reaches the terminal.
 HW_KINDS = ("gpio", "watchdog", "nvram", "i2c", "spi", "led", "mtd", "uart", "wlan", "other")
 HW_STATUSES = ("not-referenced", "referenced", "failing", "covered", "unsupported")
+# what the one-line summary prints: also `mocked` (libhwmock, opt-in), which
+# hwprofile emits only when a class is mocked. HW_STATUSES stays the base set
+# that firmae/hwreport.py's STATUSES mirrors.
+HW_SUMMARY_STATUSES = HW_STATUSES + ("mocked",)
 HW_LOUD = ("unsupported", "failing")
 
 LOCK_NAME = ".firmae.lock"  # in scratch/<IID>/; flock'ed while an image is processed
@@ -459,7 +463,7 @@ class Pipeline:
         for kind in HW_KINDS:
             entry = periph.get(kind)
             status = entry.get("status") if isinstance(entry, dict) else None
-            if isinstance(status, str) and status in HW_STATUSES:
+            if isinstance(status, str) and status in HW_SUMMARY_STATUSES:
                 found.append((kind, status))
         if not found:
             return None
