@@ -918,3 +918,42 @@ B'nin `hw_profile` uart durumu bunun sonucu olarak `covered` → `not-referenced
 - Python 3.10/3.11 çalışma zamanı (yalnızca 3.12.3); Python 3.8 artık desteklenmiyor.
 - `install.sh` gerçek koşusu; `install.sh`'in üç indirmesinin doğrulanması yok.
 - Kalan 73 zafiyet kaydının giderilmesi.
+
+## Faz 6.4 — libhwmock (2026-12-02/03)
+
+Ölçüm: WSL2 Ubuntu; A = DIR-868L (armel, uClibc 0.9.32.1), B = WNAP320 (mipseb, uClibc 0.9.29, `open64` yok). Çapraz derleyiciler (apt): `gcc-arm-linux-gnueabi` 13.3, `gcc-mips-linux-gnu` / `gcc-mipsel-linux-gnu` 12.4. **Ölçülenler** ile **ölçülmeyenler** ayrıdır.
+
+### A) Ölçülenler
+
+**Birim testleri.** Tam takım (2026-12-03 son regresyon): **2315 geçti** (önceki taban 1948). Yeni/genişleyen dosyalar: `tests/unit/test_libhwmock.py` (x86_64 test derlemesi + `tests/unit/hwmock_driver.c` ile `LD_PRELOAD` altında; çapraz derleyici varsa guest derlemeleri `readelf` ile ve MIPS için sökme testiyle: her `syscall` öncesi `li v0,N`), `tests/unit/test_hwmock_integration.py`, `test_hwserial.py` (+ `golden_hwserial.json`), `test_docker_helper.py`, `test_hwprofile_integration.py`, `test_pipeline_hwprofile.py`.
+
+**Spike (gerçek imajda, 2026-12-02).** Kernel PID 1 ortamına `LD_PRELOAD=/firmadyne/libnvram.so` koyuyor (komut satırında `FIRMAE_KERNEL` varsa `libnvram_ioctl.so`). `preInit.sh` içinde `export` işe yaramadı (`rdinit=` initramfs olmadan yok sayılıyor). uClibc `ld.so` `/etc/ld.so.preload`'ı okumuyor (0.9.29 ve 0.9.32.1). `init=` eklemek işe yaramadı. Çalışan yol: init argümanını `init=/firmadyne/hwinit.sh` ile değiştirmek. MIPS komut satırı 255 karakterde kesiliyor (~240 kullanılıyor); WNAP320'de değiştirme komut satırını kısalttı (252→249 ilk, 251→248 son emülasyon).
+
+**Son regresyon (2026-12-03; düzeltmelerden sonra).**
+
+| Koşu | Çıkış | Süre | web | Sonuç |
+|---|---|---|---|---|
+| B kapalı (`FIRMAE_HWMOCK` yok) | 0 | 388 sn | true (192.168.0.100) | `emulation.conf` ve `run.sh` altınları eşleşti; marker yok |
+| B açık (varsayılan tablo) | 0 | 387 sn | true | `[hwmock]` 5/5 satır (open 2, ioctl toplam 8); watchdog `mocked`; watchdog daemon'unun `Error in opening the device : No such device` çıktısı kayboldu |
+| A açık, kullanıcı tablosu `/dev/gpio null` | 0 | 416 sn | true (192.168.0.1) | `gpiod`'dan `[hwmock]` satırları (open + ioctl); gpio **`failing` kaldı** (kernel tarafı sysfs `/class/gpio` yinelenen kaydı hatası; Faz 6.5 alanı, preload düzeltemez) |
+| A açık, varsayılan tablo | 0 | 412 sn | true | durumlar A kapalıyla aynı |
+| B açık, son emülasyonda Ctrl-C | 130 | — | — | 30 sn sonra sıfır kalıntı |
+
+Hiçbir koşudan sonra kalıntı (loop, mount, TAP, QEMU) yok. Watchdog davranışı: daemon `WDIOC_SETTIMEOUT` için bozuk bir argüman geçiriyor (işaretçi yerine 10000000); kütüphane `EFAULT` döndürüyor, daemon `set timeout ioctl failure` basıp çalışmayı sürdürüyor.
+
+**Gerçek koşuda bulunan ve düzeltilen hatalar.** (1) Kütüphane vendor'ın bozuk `ioctl` argümanını doğrudan dereference ediyordu → watchdog daemon'u SIGSEGV (düzeltme: boru ile kopya → `EFAULT`). (2) `hwserial` satır ortasındaki `[hwmock]` kayıtlarını kaçırıyordu (konsol çıktıları iç içe). (3) Başka bir programın `Error in opening the device.` satırı watchdog sayılıyordu (sınıflandırma değişti; özellik kapalıyken de geçerli: B kapalıyken watchdog `failing` yerine `referenced`, bilinen sinyal kaybı). (4) DIR-868L'de `servd` çocukları sabit ortamla (`execle`, yalnızca PATH/HOME) başlattığı için `LD_PRELOAD` düşüyordu; `execve`/`execle` araya girmesiyle kütüphaneyi haritalayan süreç sayısı 8 → 29. FirmAE'nin kendi libnvram'ı bu çocuklarda hâlâ yok (upstream davranışı; kullanıcı kararıyla değiştirilmedi).
+
+**Bağımsız denetim (sıfır bağlam).** 1 yüksek (MIPS 2.6.36 öncesi kernel'de `$v0` yeniden yüklenmediği için `SA_RESTART` ile kesilen `read` → ENOSYS), 2 orta (eski tanıtıcı kayıtlarının yeniden kullanılan numaraları ele geçirmesi: host'ta doğrulandı; guest'in sahte `[hwmock]` satırlarıyla özellik kapalıyken `unsupported`→`mocked`: doğrulandı), 6 düşük (sarmalayıcı yedeği kernel'den farklı, host doğrulayıcısı gevşek, belge iddiaları, bayat yorumlar, boru CLOEXEC, `openImageFile` `S_ISREG` öncesi kesme). Hepsi düzeltildi ve yeniden test edildi; yukarıdaki son regresyon düzeltmelerden sonra koşuldu. MIPS düzeltmesi sökme testiyle doğrulandı (her `syscall` öncesi `li v0,N`); gerçek bir kernel'de yeniden başlatma tetiklenmedi.
+
+**Ölçülen tek sapma.** Daha önceki bir A koşusu 1154 sn sürdü (ilk init adayı zaman aşımına uğradı); sonraki 5 koşuda tekrarlanmadı, nedeni bilinmiyor (kararsızlık olarak not edildi).
+
+### B) Ölçülmeyenler
+
+- I2C/SPI/gpio türleri gerçek bir firmware'de (I2C/SPI kullanan firmware yok; gpio yalnızca `gpiod` açma/ioctl satırlarına kadar, işlevsel sonuç yok).
+- Docker modu ile `FIRMAE_HWMOCK` (yalnızca `docker-helper` birim testleri).
+- mipsel guest (derleniyor ve `readelf` ile denetleniyor, emüle edilmedi).
+- Yükleyicisi/kütüphanesi eksik dinamik ELF için sarmalayıcı denetimi.
+- İş parçacığı güvenliği.
+- Emülasyon başarı oranına etkisi daha geniş firmware setinde (iki test firmware'i hwmock olmadan da web=true'ya ulaşıyordu).
+- Gerçek bir kernel'de MIPS sistem çağrısı yeniden başlatması.
+- Faz 6.5 (kernel kanca kayıt hataları) açık.

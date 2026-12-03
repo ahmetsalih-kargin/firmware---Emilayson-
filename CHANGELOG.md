@@ -6,6 +6,52 @@ All changes are relative to upstream `master` `653565b`. Step numbers refer to
 
 ## [Unreleased] — refactor/hardening
 
+### Phase 6.4 — libhwmock, opt-in hardware mocking (2026-12-02/03)
+
+Measured 2026-12-03 on WSL2 Ubuntu (DIR-868L armel = "A", WNAP320 mipseb = "B"); tables in `TEST_REPORT.md` "Faz 6.4".
+Finding: `SECURITY.md` S33. Unit tests 2315 (was 1948). **Behaviour changes are marked.**
+
+- **`sources/libhwmock/`** (new): a freestanding `LD_PRELOAD` library (`-nostdlib`, no `DT_NEEDED`, raw inline syscalls for
+  ARM EABI, MIPS o32 and x86_64 host tests) exporting `open`, `open64`, `__libc_open`, `ioctl`, `read`, `close`, `execve`,
+  `execle`. Fallback only: it answers only when the real `open` fails with ENOENT/ENODEV/ENXIO and the path is in
+  `/firmadyne/hwmock.conf` (the table being readable is the on-switch). Kinds: watchdog, gpio, i2c, spi, null. Caller memory
+  is copied through per-call pipes, so a bogus pointer gives EFAULT instead of a crash. On MIPS every `syscall` is preceded
+  by `li $v0` (pre-2.6.36 restart semantics). `execve`/`execle` put only `libhwmock.so` back into `LD_PRELOAD`. Rate-limited
+  `[hwmock]` console log. Limits (fopen/libc-internal opens, static binaries, no thread safety, gpio is a heuristic):
+  `sources/libhwmock/README.md`.
+- **`FIRMAE_HWMOCK=1` (opt-in, default off).** `firmae/image.py` installs `libhwmock.so`, `hwinit.sh` and a table (default:
+  watchdog only; `FIRMAE_HWMOCK_CONF=<file>` for a user table, validated like the C parser, at most 8 KiB). `scripts/makeNetwork.py`
+  replaces the kernel `init=`/`rdinit=` with `init=/firmadyne/hwinit.sh` (no new command-line parameter: the MIPS command line is
+  cut at 255 characters) for the initial and the final emulation, writes `/firmadyne/hwinit.target` and the host marker
+  `scratch/<IID>/hwmock_enabled`. `scripts/hwinit.sh` appends the library to `LD_PRELOAD` and execs the intended init, skipping
+  candidates the kernel could not exec (ELF class/machine vs `/firmadyne/busybox`, `#!` interpreter). With the feature off the
+  image, `emulation.conf` and `run.sh` are byte-identical to before (goldens matched in real runs).
+- **Why an init wrapper:** the kernel sets `LD_PRELOAD=/firmadyne/libnvram.so` for PID 1; an export in `preInit.sh`,
+  `/etc/ld.so.preload` (uClibc 0.9.29 and 0.9.32.1 do not read it) and an extra `init=` did not work on real images.
+- **Reporting.** `firmae/hwserial.py` parses `[hwmock]` records anywhere in a line, only when the host marker exists
+  (otherwise counted as `hwmock_ignored`). New profile status `mocked` (fake answers, not emulation, not a success); it only
+  replaces `referenced`/`not-referenced`. `firmae/hwreport.py` lists it. `docker-helper.py` passes `FIRMAE_HWMOCK` and an
+  in-repo `FIRMAE_HWMOCK_CONF`; `install.sh` builds the library only if all three cross compilers exist; `.gitignore` covers
+  `sources/libhwmock/build/`.
+- **Behaviour change (also with the feature off):** `Error in opening the device` lines are now `device_open_failed` with no
+  peripheral class unless they name a device (they were `watchdog_error`); class and error words must be in the same SGR piece.
+  Consequence: B's watchdog is now `referenced` instead of `failing` with the feature off (known loss of signal).
+  `scripts/makeNetwork.py` `openImageFile` no longer truncates before checking for a regular file.
+- **Measured (2026-12-03).** B off: exit 0, 388 s, web true, goldens match. B on: exit 0, 387 s, web true, 5/5 `[hwmock]` lines,
+  watchdog `mocked`, the daemon's "Error in opening the device" gone (it gets EFAULT for its bogus `WDIOC_SETTIMEOUT` argument and
+  keeps running). A on with a user table `/dev/gpio null`: exit 0, 416 s, web true; gpio stays `failing` (kernel-side sysfs
+  `/class/gpio` duplicate error, Phase 6.5). A on, default table: statuses identical to A off. Ctrl-C on B on: exit 130, no
+  leftovers. `servd` on DIR-868L starts children with a fixed environment; `execve`/`execle` interposition raised the number of
+  processes mapping the library from 8 to 29.
+- **Bugs found in real runs and fixed:** SIGSEGV of the watchdog daemon (library dereferenced the bogus ioctl argument),
+  `[hwmock]` records missed mid-line, watchdog misclassification of another program's open error, `LD_PRELOAD` dropped by
+  fixed-environment `execle`. An independent zero-context audit found 1 high (MIPS syscall restart on pre-2.6.36 kernels), 2
+  medium (stale descriptor entries; fake guest `[hwmock]` lines with the feature off) and 6 low findings; all fixed and re-tested.
+- **Not verified:** I2C/SPI/gpio kinds on real firmware; Docker mode with hwmock; mipsel guest; dynamic ELF with a missing loader
+  in the wrapper's checks; thread safety; effect on emulation success over a larger firmware set; the MIPS restart fix on a real
+  kernel (checked by disassembly only). One earlier A run took 1154 s (first init candidate timed out), not reproduced in 5 later
+  runs, cause unknown. Phase 6.5 (kernel hook registration errors) is still open.
+
 ### Group 4 — downloads, dependencies, Docker 24.04, narrowed Docker, privilege separation (2026-11-18)
 
 Measured 2026-11-18 on WSL2 Ubuntu (DIR-868L armel = "A", WNAP320 mipseb = "B"); tables in `TEST_REPORT.md` "Grup 4".

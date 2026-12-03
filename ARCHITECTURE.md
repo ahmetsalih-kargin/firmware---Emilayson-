@@ -305,13 +305,16 @@ disk, NIC modeli) `firmae.config`'teki `get_*` fonksiyonlarının birebir karş�
 | Kernel `nandsim` | MTD (boş NAND) | `nandsim.parts=...` kernel komut satırı, `scripts/makeNetwork.py` (`qemuCmd`) ve `scripts/emulate.sh` (eski `run.sh` şablonu 4.4'te `emulate.sh`'ye taşındı) |
 | `libnvram` (LD_PRELOAD ile yüklenir) | NVRAM key/value. **libc `open`/`ioctl` çağrılarını YAKALAMAZ**: firmware'in kendi nvram API sembollerinin (`nvram_get`, `nvram_set`, ... ve `alias.c`'deki takma adlar) yerine geçer. Bu yüzden `/dev/nvram` açmaya çalışan bir ikili bu kütüphaneden etkilenmez | `sources/libnvram/nvram.c`, `alias.c` |
 | Dosya tabanlı düğümler | `/dev/gpio/in`, `/dev/mtd*` düğümleri | `scripts/fixImage.sh` |
-| **Yok** | I2C (`/dev/i2c-*`), SPI (`/dev/spidev*`), `gpiochip` (karakter cihaz API), vendor'a özgü diğer düğümler | — |
+| **Yok** | I2C (`/dev/i2c-*`), SPI (`/dev/spidev*`), `gpiochip` (karakter cihaz API), vendor'a özgü diğer düğümler. `FIRMAE_HWMOCK=1` ile `libhwmock` (9.2.4) yalnızca tablodaki yollar için ve yalnızca gerçek `open` ENOENT/ENODEV/ENXIO ile başarısız olursa sahte yanıt verir | `sources/libhwmock/` (opt-in, varsayılan kapalı) |
 
 **LD_PRELOAD'ı bu depo yüklemez.** `libnvram.so`'yu `LD_PRELOAD` ile yükleyen, indirilen
 hazır **enstrümante kernel**'dir (`init/main.c` değişikliği; `sources/libnvram/README.md:48-49`).
-Bu repoda o kodu değiştirmek mümkün değil; dolayısıyla ikinci bir preload kütüphanesi
-(`libhwmock`, bkz. 9.2) kernel değişikliği ya da başka bir yükleme yolu (ör. imajdaki
-`/etc/ld.so.preload`, init sarmalayıcısı) gerektirebilir; hangisinin çalıştığı **denenmedi**.
+Bu repoda o kodu değiştirmek mümkün değil; ikinci bir preload kütüphanesi (`libhwmock`, bkz. 9.2.4)
+için yükleme yolu **gerçek imajda denendi** (2026-12-02, Faz 6.4 keşfi): kernel PID 1 ortamına
+`LD_PRELOAD=/firmadyne/libnvram.so` (komut satırında `FIRMAE_KERNEL` varsa `libnvram_ioctl.so`) koyar;
+`preInit.sh` içinde `export` **işe yaramadı** (`rdinit=` initramfs olmadığı için yok sayılıyor);
+uClibc `ld.so` `/etc/ld.so.preload` dosyasını **okumuyor** (0.9.29 ve 0.9.32.1); `init=` eklemek
+işe yaramadı. Çalışan yol, init argümanını `init=/firmadyne/hwinit.sh` ile **değiştirmektir** (9.2.4).
 
 **Kullanılmayan bileşen:** `strace` ikilileri `firmae.config:28` (`BINARIES`) üzerinden
 `makeImage.sh` tarafından imaja `/firmadyne/strace` olarak kopyalanır, ancak depodaki hiçbir
@@ -328,7 +331,7 @@ olmadığı — WSL2'de dinamik test ile doğrulanacak.
 > (boru hattı bağlantısı) üzerinden eklendi ve **iki firmware (DIR-868L ARM, WNAP320 MIPS) ile
 > gerçek emülasyon koşusunda doğrulandı** (ölçümler: TEST_REPORT.md "Faz 6.1"). Doğrulanmayanlar:
 > Python 3.10/3.11 çalışma zamanı (3.8 artık desteklenmiyor, bkz. §12), ikinci bağımsız denetim, analyze/debug/run/boot ve Docker modları, daha geniş
-> firmware seti. Komut satırı izi (9.2.1b) ve asgari toplu rapor (9.2.1c) birim testli eklendi (iki gerçek analyze logunda ölçüldü; rapor gerçek sette çalıştırılmadı). Guest içi strace ile dinamik izleme ve `libhwmock` (9.2.3) **yapılmadı.**
+> firmware seti. Komut satırı izi (9.2.1b) ve asgari toplu rapor (9.2.1c) birim testli eklendi (iki gerçek analyze logunda ölçüldü; rapor gerçek sette çalıştırılmadı). Guest içi strace ile dinamik izleme **yapılmadı.** `libhwmock` (Faz 6.4, 9.2.4) opt-in olarak eklendi (2026-12-02/03; `FIRMAE_HWMOCK=1`, varsayılan kapalı); yalnızca watchdog türü gerçek firmware'de doğrulandı.
 
 #### 9.2.1 Profil akışı (uygulandı, iki firmware ile gerçek koşuda doğrulandı)
 
@@ -406,6 +409,14 @@ Ortak kurallar:
 | `failing` | Seri logda açma/ioctl/kayıt hatası görüldü (ör. `No such device`, `Cannot register character device`) |
 | `covered` | Mevcut katmanlardan biri (kernel stub, nandsim, libnvram, dosya düğümü, QEMU) karşılıyor |
 | `unsupported` | Kullanılıyor ama bu mimaride karşılayan katman yok |
+| `mocked` | **Yalnızca `FIRMAE_HWMOCK=1` koşusunda:** `libhwmock` bu sınıf için `[hwmock]` kaydı bastı ve durum aksi halde `referenced`/`not-referenced` olacaktı. Guest'e **sahte yanıt** verildi: emülasyon değil, "çalışıyor" da değil. `failing`, `unsupported` ve `covered` hiçbir zaman `mocked` ile değiştirilmez |
+
+**Sınıflandırma değişikliği (Faz 6.4, özellik kapalıyken de geçerli):** `Error in opening the device` satırları artık
+`device_open_failed` olur ve bir cihaz adı taşımıyorsa **hiçbir sınıfa** yazılmaz (notlarda "adsız" olarak listelenir);
+eskiden `watchdog_error` sayılıyordu. WNAP320'de aynı metni hem watchdog daemon'u hem `panel_led` (`/dev/led`) basıyor ve
+satırdan hangisi olduğu anlaşılmıyor; ayrıca SGR sıfırlamasıyla ayrılan parçalarda (renkli "Starting watchdog." başlığı +
+başka programın hatası) sınıf sözcüğü ve hata sözcüğü aynı parçada olmalıdır. **Bilinen sinyal kaybı:** B (WNAP320)
+özellik kapalıyken watchdog artık `failing` yerine `referenced` görünüyor.
 
 **Kural: `unsupported` hiçbir zaman başarılı gösterilmez.** Emülasyon "başarılı" (web
 erişilebilir) olsa bile profil bu durumu açıkça listeler; özet satırı da `unsupported`
@@ -461,7 +472,7 @@ taranamadı; yalnızca dosya listesi ve seri log incelendi. Gözlemler:
 - Her iki mimaride firmadyne kernel kancaları `Cannot register character device` basıyor
   (ARM: `watchdog`, `wdt`; MIPS: `gpio`, `watchdog`, `wdt`). Nedeni **araştırılmadı**.
 - WLAN ioctl `No such device` en gürültülü kaynak (kapsam dışı).
-- WSL'de çapraz derleyici yok (`libhwmock` için engel, bkz. 9.2.3).
+- Keşif sırasında WSL'de çapraz derleyici yoktu; kullanıcı kararıyla kuruldu (apt: `gcc-arm-linux-gnueabi` 13.3, `gcc-mips-linux-gnu` / `gcc-mipsel-linux-gnu` 12.4) ve `libhwmock` derlendi (9.2.4).
 
 #### 9.2.3 Yapılmayanlar / öneri (uygulanmadı)
 
@@ -474,19 +485,85 @@ taranamadı; yalnızca dosya listesi ve seri log incelendi. Gözlemler:
 
 1. *Dosya tabanlı düğüm* (mevcut desen, en ucuz): yalnızca `read` bekleyen basit
    kullanımlar.
-2. *`libhwmock`:* `/dev/i2c-*` için `I2C_SLAVE`, `I2C_RDWR`, `I2C_SMBUS`; `/dev/spidev*` için
-   `SPI_IOC_MESSAGE(n)`, `SPI_IOC_RD/WR_*`; tablo dosyasından (`/firmadyne/hwmock/*.conf`) yanıt.
-   **Seviye: işlem (transaction) seviyesi**, register seviyesi değil.
-   *Önemli:* `libnvram`'dan farklı olarak bu kütüphane firmware'in kendi sembollerinin yerine
-   geçmez; libc'nin `open`/`ioctl`/`read`/`write` çağrılarını **gerçekten araya girerek (libc
-   interposer)** yakalamak zorundadır. **Statik bağlı ikililer ve doğrudan syscall yapanlar
-   kapsanmaz.** Yüklenmesi de açık bir sorudur: `LD_PRELOAD`'ı hazır kernel ayarlıyor (bkz. 9.1),
-   ikinci bir kütüphane kernel değişikliği ya da başka bir yükleme yolu gerektirebilir.
-   *Risk:* firmware'ler eski uClibc/glibc sürümleriyle derlenmiş; `libnvram`'ı üreten
-   çapraz derleme zinciri repoda yok, WSL'de de yok. Bu katmana ancak profil verisi gerekliliği
-   gösterirse ve toolchain ile yükleme yolu kararı alındıktan sonra (ayrı onayla) geçilir.
+2. *`libhwmock`:* **uygulandı (Faz 6.4, 2026-12-02/03, opt-in, varsayılan kapalı); tasarım ve ölçümler 9.2.4'te.**
+   Önerideki I2C/SPI hedefinden farklı olarak kullanıcı kararıyla kapsam **önce watchdog**'tur; GPIO/I2C/SPI işleyicileri
+   kodda vardır ama gerçek firmware'de **doğrulanmadı** (elde I2C/SPI kullanan firmware yok). Tablo yolu önerilen
+   `/firmadyne/hwmock/*.conf` değil tek dosya `/firmadyne/hwmock.conf`'tur. Yükleme ve toolchain soruları 9.1 ve 9.2.4'te
+   yanıtlandı. Statik bağlı ikililer, doğrudan syscall yapanlar ve libc içi `fopen` kapsanmaz.
 3. *Kernel stub listesini genişletme veya QEMU cihaz modeli:* ayrı kernel/QEMU reposunda
    değişiklik ve yeniden derleme gerektirir — kapsam dışı, yalnızca belgelenmiş ihtiyaçla.
+
+#### 9.2.4 `libhwmock` (Faz 6.4, opt-in; 2026-12-02/03)
+
+`FIRMAE_HWMOCK=1` (varsayılan kapalı; `""`/`0` kapalı, başka değer hata) ile guest'e bir `LD_PRELOAD` kütüphanesi
+(`/firmadyne/libhwmock.so`) yüklenir. Kütüphane **yalnızca yedek** (fallback) davranır: gerçek `open` yalnızca
+ENOENT/ENODEV/ENXIO ile başarısız olursa ve yol tabloda eşleşirse `/dev/null` üzerinde bir tanıtıcı döndürür; `ioctl`/`read`
+bu tanıtıcıda küçük bir aygıt modeliyle yanıtlanır. Var olan ve açılan bir düğümü hiçbir zaman değiştirmez. Kullanıcı kararları:
+kapsam önce watchdog, GPIO/I2C/SPI işleyicileri dahil ama gerçek firmware'de doğrulanmadı; çapraz derleyiciler WSL'e kuruldu;
+yalnızca `libhwmock` ortamı değiştiren `exec`'ler boyunca taşınır (libnvram taşınmaz).
+
+```
+ FIRMAE_HWMOCK=1
+   makeImage (firmae/image.py)   → /firmadyne/libhwmock.so, hwinit.sh (0755), hwmock.conf
+   makeNetwork.py                → init=/firmadyne/hwinit.sh, /firmadyne/hwinit.target,
+                                    scratch/<IID>/hwmock_enabled   (ilk VE son emülasyon)
+   guest PID 1 = hwinit.sh       → LD_PRELOAD += libhwmock.so → asıl init'e exec
+   guest [hwmock] satırları      → hwserial (yalnızca marker varsa) → hwprofile `mocked`
+```
+
+**Kütüphane (`sources/libhwmock/`: `hwmock.c`, `arch.h`, `Makefile`, `hwmock.conf`, `README.md`).**
+`-nostdlib`, `DT_NEEDED` yok, sembol sürümü yok; eski uClibc `ld.so` için SysV hash. Sistem çağrıları mimariye göre satır içi
+(ARM EABI, MIPS o32, test için x86_64). MIPS'te her `syscall`'ın hemen önünde `li $v0,<nr>` vardır (2.6.36 öncesi kernel
+kesilen sistem çağrısını `syscall`'dan önceki komuttan yeniden başlatır; derlemeden sökme testi). Tanımsız tek sembol zayıf
+`__errno_location`. Dışa aktarılanlar: `open`, `open64`, `__libc_open`, `ioctl`, `read`, `close`, `execve`, `execle`. Etkin olma
+koşulu: `/firmadyne/hwmock.conf` okunabilir olması (tablo anahtardır; ortam değişkenine bakılmaz). Sahte tanıtıcı, `fstat`
+kimliğiyle (`st_dev`/`st_ino`/`st_rdev`) izlenen bir `/dev/null` tanıtıcısıdır. **Çağıran belleğine hiç doğrudan erişilmez:**
+tüm kopyalar çağrı başına `O_CLOEXEC` bir boru üzerinden kernel'e yaptırılır; bozuk bir işaretçi çökme değil `EFAULT` verir.
+Türler: `watchdog`, `gpio`, `i2c`, `spi`, `null`. Konsola hız sınırlı `[hwmock] <olay> pid= comm= path= [req=]` satırı basar.
+`execve`/`execle`, ortamı değiştiren `exec`'lerde yalnızca `/firmadyne/libhwmock.so`'yu `LD_PRELOAD`'a ekler (yoksa).
+Sınırlar `sources/libhwmock/README.md`'de: `fopen`/libc içi açmalar ve statik ikililer kapsanmaz, `dup` ile türetilen
+tanıtıcılar sahte değildir, iş parçacığı/sinyal güvenli değildir, gpio bir sezgidir (gerçek bir sürücü modeli değil).
+
+**Neden init sarmalayıcısı (spike, gerçek imaj):** kernel `LD_PRELOAD`'ı kendisi ayarlar ve `preInit.sh` `export`'u etkisizdir;
+uClibc `/etc/ld.so.preload`'ı okumaz; `init=` eklemek işe yaramadı; MIPS kernel komut satırı 255 karakterde kesilir
+(~240 kullanılıyor), bu yüzden **yeni komut satırı parametresi eklenmez, mevcut `init=`/`rdinit=` değiştirilir** (WNAP320'de
+252→249 ilk, 251→248 son emülasyon). `scripts/hwinit.sh` `LD_PRELOAD`'a kütüphaneyi ekler ve çekirdeğin çalıştıracağı init'e
+`exec` eder (`/firmadyne/hwinit.target`; boş/yoksa `/sbin/init`, `/etc/init`, `/bin/init`, `/bin/sh`). Adayları `exec`'ten önce
+denetler (ELF sınıfı/makinesi `/firmadyne/busybox` ile, `#!` yorumlayıcısı, çalıştırılabilirlik) ve uygun olmayanı atlar.
+**Yakalanmayanlar:** yükleyicisi/kütüphanesi eksik dinamik ELF, bozuk ELF (guest panik yapar). Kendini yeniden başlatma
+döngüsüne karşı koruma vardır. `makeNetwork.py` karar tablosu: `init=<X>` → hedef X, `rdinit=<X>` → varsayılan sıra; değiştirme
+asla daha uzun değildir, daha kısa özgün değer ve sarmalayıcının kendisi reddedilir. Hem ilk (`run.<arch>.sh`) hem son
+(`emulation.conf` `QEMU_INIT`) emülasyon aynı değeri kullanır.
+
+**Entegrasyon.** `firmae/image.py`: kütüphane, sarmalayıcı ve tablo yeni dosya olarak (symlink izlenmez) kurulur; varsayılan
+tablo yalnızca watchdog (`/dev/watchdog*`, `/dev/wdt*`, `/dev/misc/watchdog`); `FIRMAE_HWMOCK_CONF=<dosya>` kullanıcı tablosu,
+en çok 8 KiB ASCII ve C ayrıştırıcısını yansıtan bir doğrulayıcıdan geçer (kütüphanenin sessizce atlayacağı kural hata olur).
+Kapalıyken imaj, `emulation.conf` ve `run.sh` altın dosyalarıyla **bayt bayt aynıdır** (gerçek koşuda eşleşti).
+`install.sh` kütüphaneyi yalnızca üç çapraz derleyici de varsa derler, başarısızlık ölümcül değildir. `docker-helper.py`
+`FIRMAE_HWMOCK` ve repo içindeki bir `FIRMAE_HWMOCK_CONF`'u konteynere iletir (**Docker modu hwmock ile koşulmadı**).
+
+**Raporlama.** `firmae/hwserial.py` `[hwmock]` kayıtlarını satırın herhangi bir yerinde ayrıştırır, ama **yalnızca** host'un
+yazdığı `scratch/<IID>/hwmock_enabled` marker'ı varsa; yoksa kayıtlar sayılır (`hwmock_ignored`) ve sıradan satır gibi
+sınıflandırılır. `firmae/hwprofile.py` yeni `mocked` durumunu yalnızca `referenced`/`not-referenced` yerine koyar;
+`firmae/hwreport.py` ve özet satırı `mocked`'i listeler, başarı saymaz.
+
+**Ölçümler (WSL2, 2026-12-03 son regresyon; ayrıntı TEST_REPORT.md "Faz 6.4").** Tam birim takımı 2315 geçti (önceki 1948).
+B = WNAP320 (mipseb): kapalı çıkış 0, 388 sn, web true (192.168.0.100), altınlar eşleşti, marker yok; açık çıkış 0, 387 sn,
+web true, `[hwmock]` 5/5 satır (open 2, ioctl 8 toplam), watchdog `mocked`, watchdog daemon'unun
+`Error in opening the device : No such device` çıktısı kayboldu; daemon'un `WDIOC_SETTIMEOUT` argümanı bozuk (vendor işaretçi
+yerine 10000000 geçiriyor), kütüphane `EFAULT` verir, daemon `set timeout ioctl failure` basıp çalışmayı sürdürür.
+A = DIR-868L (armel), kullanıcı tablosu `/dev/gpio null`: çıkış 0, 416 sn, web true, `gpiod`'dan `[hwmock]` satırları; gpio
+**`failing` kaldı** (kernel tarafı sysfs `/class/gpio` yinelenen kaydı hatası; Faz 6.5 alanı, bir preload bunu düzeltemez).
+A varsayılan tabloyla: çıkış 0, 412 sn, durumlar kapalıyla aynı. B açıkken son emülasyonda Ctrl-C: çıkış 130, 30 sn sonra
+kalıntı yok. DIR-868L'de `servd` çocukları sabit ortamla (`execle`, yalnızca PATH/HOME) başlattığı için `LD_PRELOAD` düşüyordu;
+`execve`/`execle` araya girmesiyle kütüphaneyi haritalayan süreç sayısı 8 → 29. (FirmAE'nin kendi libnvram'ı da bu çocuklarda yoktur;
+upstream davranışı, kullanıcı kararıyla değiştirilmedi.)
+
+**Doğrulanmayanlar:** I2C/SPI/gpio türleri gerçek bir firmware'de (ihtiyaç duyan firmware yok); Docker modu ile hwmock; mipsel
+guest; yükleyicisi eksik dinamik ELF'in sarmalayıcı denetimi; iş parçacığı güvenliği; daha geniş firmware setinde başarı oranına
+etkisi (iki test firmware'i hwmock olmadan da web=true'ya ulaşıyordu); MIPS yeniden başlatma düzeltmesi gerçek bir kernel'de
+yeniden başlatma tetiklenerek değil, sökme testiyle doğrulandı. Daha önce bir A koşusu 1154 sn sürdü (ilk init adayı zaman
+aşımına uğradı); sonraki 5 koşuda tekrarlanmadı, nedeni bilinmiyor. Faz 6.5 (kernel kanca kayıt hataları) **açık**.
 
 ### 9.3 Gerçek donanım ile mock farkları (her mock için belgelenecek)
 
