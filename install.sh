@@ -154,3 +154,17 @@ if ! test -e "./analyses/chromedriver"; then
     unzip chromedriver_linux64.zip -d ./analyses/
     rm -rf chromedriver_linux64.zip
 fi
+
+# BEGIN libhwmock
+# Optional: build the hardware-mock preload library (sources/libhwmock/README.md)
+# into binaries/libhwmock.so.{armel,mipseb,mipsel}, only when the cross compilers
+# are installed (Ubuntu: gcc-arm-linux-gnueabi gcc-mips-linux-gnu
+# gcc-mipsel-linux-gnu; not installed by this script). Never fatal: without the
+# library, firmware hardware mocking is simply unavailable.
+if command -v make >/dev/null 2>&1 && command -v arm-linux-gnueabi-gcc >/dev/null 2>&1 \
+   && command -v mips-linux-gnu-gcc >/dev/null 2>&1 && command -v mipsel-linux-gnu-gcc >/dev/null 2>&1; then
+    make -C sources/libhwmock install || echo "WARNING: building libhwmock failed; hardware mocking is unavailable" >&2
+else
+    echo "NOTE: cross compilers for libhwmock not found; skipping it (see sources/libhwmock/README.md)"
+fi
+# END libhwmock

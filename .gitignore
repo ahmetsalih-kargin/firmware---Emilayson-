@@ -9,3 +9,6 @@ scratch/
 *binwalk*
 result.txt
 chromedriver
+
+# libhwmock build directory (make -C sources/libhwmock)
+sources/libhwmock/build/
