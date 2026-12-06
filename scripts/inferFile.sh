@@ -1,8 +1,9 @@
+# shellcheck shell=bash
 BUSYBOX="/busybox"
 
 ${BUSYBOX} touch /firmadyne/init
 
-if (${FIRMAE_BOOT}); then
+if [ "$FIRMAE_BOOT" = true ]; then
   arr=()
   if [ -e /kernelInit ]; then
     for FILE in `${BUSYBOX} strings ./kernelInit`
@@ -52,7 +53,7 @@ fi
 
 ${BUSYBOX} echo '/firmadyne/preInit.sh' >> /firmadyne/init
 
-if (${FIRMAE_ETC}); then
+if [ "$FIRMAE_ETC" = true ]; then
     if [ -e /etc/init.d/uhttpd ]; then
         echo -n "/etc/init.d/uhttpd start" > /firmadyne/service
         echo -n "uhttpd" > /firmadyne/service_name

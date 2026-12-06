@@ -305,9 +305,10 @@ def run_block(repo_root, tmp_path, existing="", **env):
     return calls.read_text().splitlines() if calls.exists() else []
 
 
-def test_install_creates_no_users_by_default(repo_root, tmp_path):
-    assert run_block(repo_root, tmp_path) == []
-    assert run_block(repo_root, tmp_path, FIRMAE_CREATE_USERS="0") == []
+@pytest.mark.parametrize("env", [{}, {"FIRMAE_CREATE_USERS": "0"}])
+def test_install_creates_only_extraction_account_by_default(repo_root, tmp_path, env):
+    calls = run_block(repo_root, tmp_path, **env)
+    assert len(calls) == 1 and calls[0].endswith(" firmae-extract")
 
 
 def test_install_creates_the_two_system_users_on_request(repo_root, tmp_path):

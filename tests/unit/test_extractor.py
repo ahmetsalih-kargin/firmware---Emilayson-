@@ -87,11 +87,35 @@ def test_psql_check_closes_connection(ext, monkeypatch):
 
 # ------------------------------- unprivileged extraction (FIRMAE_EXTRACT_USER, SECURITY.md S9)
 
-def test_binwalk_run_as_root_only_when_root(ext, monkeypatch):
+def test_binwalk_refuses_root(ext, monkeypatch):
     monkeypatch.setattr(os, "geteuid", lambda: 0)
-    assert ext.binwalk_args() == ["--run-as=root", "--preserve-symlinks", "-e", "-r"]
+    with pytest.raises(PermissionError):
+        ext.binwalk_args()
     monkeypatch.setattr(os, "geteuid", lambda: 999)
     assert ext.binwalk_args() == ["--preserve-symlinks", "-e", "-r"]
+
+
+@pytest.mark.linux
+def test_offline_filter_applies_to_child_process(ext):
+    import subprocess
+    pytest.importorskip("seccomp")
+    program = r"""
+import runpy, subprocess, sys
+f = runpy.run_path(sys.argv[1])
+f['restrict_worker_connections']()
+child = '''
+import errno, socket
+for family in (socket.AF_INET, socket.AF_UNIX):
+    try:
+        socket.socket(family)
+    except OSError as e:
+        assert e.errno == errno.EPERM
+    else:
+        raise AssertionError("unexpected socket access")
+'''
+subprocess.run([sys.executable, '-c', child], check=True)
+"""
+    subprocess.run([sys.executable, "-c", program, ext.__file__], check=True, timeout=15)
 
 
 def test_binwalk_scan_gets_binwalk_args(ext, tmp_path, monkeypatch):
@@ -223,5 +247,61 @@ def test_main_clears_the_umask_only_in_unprivileged_staging(ext, tmp_path, monke
     monkeypatch.setattr(ext, "Extractor", E)
     extra = ["--done-list", str(lst)] if staging else []
     monkeypatch.setattr(sys, "argv", ["extractor.py", "-d"] + extra + [str(tmp_path / "in"), str(tmp_path / "out")])
-    assert ext.main() == 0
+    assert ext.main() == (1 if euid == 0 else 0)
     assert calls == ([] if umask is None else [umask])
+
+
+def test_rootfs_search_stays_in_extracted_directories(ext, tmp_path):
+    actual = tmp_path / "real"
+    for name in ("bin", "usr", "etc", "lib"):
+        (actual / name).mkdir(parents=True)
+        (actual / name / "file").touch()
+    wrapper = tmp_path / "wrapper"
+    wrapper.mkdir()
+    (wrapper / "alias").symlink_to(actual, target_is_directory=True)
+    assert ext.Extractor.io_find_rootfs(str(wrapper)) == (False, str(wrapper))
+    assert ext.Extractor.io_find_rootfs(str(actual)) == (True, str(actual))
+
+
+def test_magic_handle_closed_when_lookup_fails(ext, tmp_path, monkeypatch):
+    events = []
+    class Handle:
+        def load(self):
+            pass
+
+        def file(self, path):
+            raise ext.magic.MagicException("lookup failed")
+
+        def close(self):
+            events.append("closed")
+    monkeypatch.setattr(ext.magic, "open", lambda flags: Handle())
+    assert ext.Extractor.magic(str(tmp_path)) is None
+    assert events == ["closed"]
+
+
+def test_interrupted_output_does_not_count_as_finished(ext, tmp_path):
+    item = make_item(ext, tmp_path)
+    item.output = str(tmp_path / "image")
+    def interrupted(base):
+        with open(base + ".kernel", "wb") as f:
+            f.write(b"partial")
+        raise OSError("write failed")
+    with pytest.raises(OSError):
+        item._publish(".kernel", interrupted)
+    assert not item._output_exists(item.get_kernel_path())
+
+
+def test_batch_skips_output_inside_input_and_links(ext, tmp_path):
+    firmware = tmp_path / "firmware"
+    firmware.mkdir()
+    image = firmware / "image.bin"
+    image.touch()
+    (firmware / "alias").symlink_to(image)
+    out = firmware / "archives"
+    out.mkdir()
+    (out / "prior.tar.gz").touch()
+    extractor = ext.Extractor(str(firmware), str(out), numproc=False)
+    seen = []
+    extractor._extract_item = seen.append
+    extractor.extract()
+    assert seen == [str(image)]

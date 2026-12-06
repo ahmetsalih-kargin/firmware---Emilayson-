@@ -9,6 +9,7 @@ import os
 import shutil
 import stat
 import time
+from unittest.mock import Mock
 
 import pytest
 
@@ -293,7 +294,8 @@ case "$f" in
 esac
 """)
     monkeypatch.chdir(project)
-    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    # Simulate only the CLI privilege check; the stage stubs run as this user.
+    monkeypatch.setattr(cli, "os", Mock(wraps=os, geteuid=lambda: 0))
     code = cli.main(["-c", "dlink", str(fw)])
     seen = [os.path.basename(l) for l in (project / "extractor_calls").read_text().splitlines()]
     assert seen == ["a.bin", "a.bin", "b.bin", "b.bin", "c.bin", "c.bin"]     # -nk and -nf for each
@@ -514,6 +516,11 @@ def as_user(project, monkeypatch, tmp_path):
     it was given) and records argv / env / cwd."""
     import pwd
     from firmae import extractuser, pipeline
+    from scripts import util
+    register = Mock(return_value=IID)
+    recorded = Mock()
+    monkeypatch.setattr(util, "register_image", register)
+    monkeypatch.setattr(util, "record_extraction", recorded)
     me = pwd.getpwuid(os.getuid())
     monkeypatch.setenv("FIRMAE_EXTRACT_USER", me.pw_name)
     monkeypatch.setenv("FIRMAE_EXTRACT_TMP", str(tmp_path / "xbase"))
@@ -546,6 +553,9 @@ def as_user(project, monkeypatch, tmp_path):
         out = inner[-1]
         if behaviour["rc"] or behaviour["timeout"]:
             return behaviour["rc"], behaviour["timeout"]
+        if "--version-file" in inner and "version" in behaviour:
+            with open(inner[inner.index("--version-file") + 1], "wb") as f:
+                f.write(behaviour["version"])
         skip = set() if behaviour["ignore_done"] else set(done)
         if "-nk" in inner and IID + ".tar.gz" not in skip:
             with open(os.path.join(out, IID + ".tar.gz"), "wb") as f:
@@ -558,7 +568,8 @@ def as_user(project, monkeypatch, tmp_path):
                 f.write(data)
         return 0, False
     monkeypatch.setattr(pipeline, "run_with_timeout", spy)
-    return _NS(calls=calls, events=events, behaviour=behaviour, base=tmp_path / "xbase", user=me)
+    return _NS(calls=calls, events=events, behaviour=behaviour, base=tmp_path / "xbase", user=me,
+               register=register, recorded=recorded)
 
 
 def test_extract_user_unset_runs_the_extractor_as_before(project, monkeypatch):
@@ -592,16 +603,16 @@ def test_extract_user_runs_setpriv_with_a_whitelisted_environment(project, as_us
         ws = os.path.dirname(os.path.dirname(inner[1]))
         assert os.path.dirname(ws) == str(as_user.base)
         assert inner[1] == os.path.join(ws, "bin", "extractor.py")
-        assert inner[2:9] == ["-b", "dlink", "-sql", "127.0.0.1", "-np", flag, "--done-list"]
+        assert inner[2:4] == ["--image-id", IID]
+        assert "-sql" not in inner and flag in inner
         assert inner[-2] == os.path.join(ws, "in", "DIR-868L.zip")
         assert inner[-1] == os.path.join(ws, "out") and call["cwd"] == os.path.join(ws, "tmp")
         assert call["staged"] == [True, True]
         env = call["env"]
-        assert env["FIRMAE_DB_PASSWORD"] == "s3cret" and "UNRELATED_SECRET" not in env
+        assert "FIRMAE_DB_PASSWORD" not in env and "UNRELATED_SECRET" not in env
         assert "PROJECT" not in env and "STUB_IID" not in env
         assert env["HOME"] == os.path.join(ws, "home") and env["TMPDIR"] == os.path.join(ws, "tmp")
-        assert set(env) <= {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "HOME", "TMPDIR", "USER", "LOGNAME"} | \
-            {k for k in env if k.startswith(("FIRMAE_DB_", "PG"))}
+        assert set(env) <= {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "HOME", "TMPDIR", "USER", "LOGNAME"}
         assert "PGPASSFILE" not in env
     # the root side published the normalised output under the usual names
     import tarfile
@@ -628,7 +639,7 @@ def test_extract_user_without_brand_passes_the_brand_the_extractor_would_derive(
     cfg = config.load(str(project))
     code = Pipeline(cfg, "check", "auto", Reporter(out=io.StringIO(), color=False)).run_firmware(str(d / "a.zip"))
     assert code == ExitCode.OK
-    assert as_user.calls[0]["inner"][2:4] == ["-b", "netgear"]
+    assert as_user.register.call_args.args[1] == "netgear"
 
 
 def test_extract_user_missing_is_an_extraction_error_never_root(project, as_user, monkeypatch):
@@ -691,16 +702,41 @@ def test_extract_user_existing_output_is_never_replaced(project, as_user):
     assert (project / "images" / (IID + ".tar.gz")).read_bytes() == b"published before"
 
 
-def test_extract_user_fallback_tag_without_database(project, as_user):
-    """No image id from the database: extractor.py's "<basename>_<md5>" name is still accepted."""
-    from firmae.pipeline import firmware_digest
-    (project / "scripts/util.py").write_text('#!/bin/bash\ncase "$1" in get_iid) exit 1;; esac\n')
-    firmware = fw(project)
-    tag = os.path.basename(firmware) + "_" + firmware_digest(firmware)
-    as_user.behaviour["extra"] = {tag + ".tar.gz": _tiny_tgz()}
+def test_extract_user_database_failure_stops_before_worker(project, as_user):
+    import psycopg2
+    as_user.register.side_effect = psycopg2.OperationalError("database unavailable")
     code, out, _ = run(project)
-    assert code == ExitCode.DATABASE                      # the pipeline's own get_iid fails next
-    assert (project / "images" / (tag + ".tar.gz")).exists()
+    assert code == ExitCode.DATABASE and "database unavailable" in out
+    assert as_user.calls == []
+
+
+def test_extract_user_version_and_completion_recorded_by_parent(project, as_user):
+    as_user.behaviour["version"] = b"Linux kernel version 4.1"
+    assert run(project)[0] == ExitCode.OK
+    assert [c.kwargs for c in as_user.recorded.call_args_list] == [
+        {"completed": "-nk"}, {"version": "Linux kernel version 4.1"}, {"completed": "-nf"}]
+    assert all(c.args == (IID, "127.0.0.1") for c in as_user.recorded.call_args_list)
+
+
+def test_extract_user_retry_repairs_db_after_output_was_published(project, as_user):
+    import psycopg2
+    as_user.recorded.side_effect = psycopg2.OperationalError("connection interrupted")
+    assert run(project)[0] == ExitCode.DATABASE
+    image = project / "images" / (IID + ".tar.gz")
+    published_inode = image.stat().st_ino
+    as_user.recorded.reset_mock(side_effect=True)
+    assert run(project)[0] == ExitCode.OK
+    assert image.stat().st_ino == published_inode
+    assert as_user.recorded.call_args_list[0].kwargs == {"completed": "-nk"}
+
+
+@pytest.mark.parametrize("data", [b"x" * 4097, b"v\x00tail"])
+def test_extract_user_invalid_version_is_refused_before_publication(project, as_user, data):
+    as_user.behaviour["version"] = data
+    code, out, _ = run(project)
+    assert code == ExitCode.EXTRACTION and "invalid kernel version" in out
+    assert not (project / "images" / (IID + ".kernel")).exists()
+    assert [c.kwargs for c in as_user.recorded.call_args_list] == [{"completed": "-nk"}]
 
 
 def test_extract_user_kills_before_and_after_each_run(project, as_user):

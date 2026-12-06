@@ -6,7 +6,7 @@ from firmware.loader import FirmwareLoader
 
 import datetime
 import json
-import urlparse
+from urllib import parse as urlparse
 
 
 class HuaweiZHSpider(Spider):
@@ -25,7 +25,7 @@ class HuaweiZHSpider(Spider):
             callback=self.parse_category)
 
     def parse_category(self, response):
-        json_response = json.loads(response.body_as_unicode())
+        json_response = json.loads(response.text)
 
         for category in json_response:
             yield Request(
@@ -36,7 +36,7 @@ class HuaweiZHSpider(Spider):
                 callback=self.parse_product)
 
     def parse_product(self, response):
-        json_response = json.loads(response.body_as_unicode())
+        json_response = json.loads(response.text)
 
         for product in json_response:
             yield Request(
@@ -48,7 +48,7 @@ class HuaweiZHSpider(Spider):
                 callback=self.parse_download)
 
     def parse_download(self, response):
-        json_response = json.loads(response.body_as_unicode())
+        json_response = json.loads(response.text)
 
         for file in json_response:
             if file["subFileType"] == "firmware":

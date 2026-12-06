@@ -6,7 +6,7 @@ from scrapy.http import Request
 from firmware.items import FirmwareImage
 from firmware.loader import FirmwareLoader
 
-import urlparse
+from urllib import parse as urlparse
 
 class TPLinkZHSpider(Spider):
     name = "tp-link_zh"
@@ -31,13 +31,13 @@ class TPLinkZHSpider(Spider):
 
     def parse_product(self, response):
         text = response.xpath("//div[@class='download']/table[1]//tr[1]/td[2]//text()").extract()[
-            0].encode("ascii", errors="ignore")
+            0].encode("ascii", errors="ignore").decode("ascii")
         date = response.xpath(
             "//div[@class='download']/table[1]//tr[4]/td[2]//text()").extract()
         href = response.xpath(
             "//div[@class='download']/table[1]//tr[5]/td[2]/a/@href").extract()[0]
         desc = response.xpath(
-            "//div[@class='download']/table[1]//tr[1]/td[2]//text()").extract()[0].encode("utf-8")
+            "//div[@class='download']/table[1]//tr[1]/td[2]//text()").extract()[0]
 
         build = None
         product = None
@@ -49,7 +49,7 @@ class TPLinkZHSpider(Spider):
 
         item = FirmwareLoader(item=FirmwareImage(),
                               response=response, date_fmt=["%Y/%m/%d"])
-        item.add_value("url", href.encode("utf-8"))
+        item.add_value("url", href)
         item.add_value("date", item.find_date(date))
         item.add_value("description", desc)
         item.add_value("build", build)

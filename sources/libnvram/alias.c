@@ -235,18 +235,21 @@ int envram_get(const char* key, char *buf) {
 int envram_get_func(const char* key, char *buf) __attribute__ ((alias ("envram_get")));
 int envram_getf(const char* key, const char *fmt, ...) {
     va_list va;
+    if (!fmt) return !E_FAILURE;
     char *val = nvram_get(key);
 
     if (!val) {
-        return !E_SUCCESS;
+        return !E_FAILURE;
     }
 
     va_start(va, fmt);
-    vsscanf(val, fmt, va);
+    /* Older guest libcs export vsscanf under its original ABI name. */
+    extern int guest_vsscanf(const char *, const char *, va_list) __asm__("vsscanf");
+    int matched = guest_vsscanf(val, fmt, va);
     va_end(va);
 
     free(val);
-    return !E_FAILURE;
+    return matched > 0 ? !E_SUCCESS : !E_FAILURE;
 }
 int nvram_getf(const char* key, const char *fmt, ...) __attribute__ ((alias ("envram_getf")));
 
@@ -269,7 +272,7 @@ int nvram_setf(const char* key, const char* fmt, ...) __attribute__ ((alias ("en
 int envram_unset(const char *key) {
     return !nvram_unset(key);
 }
-int envram_unset_func(void) __attribute__ ((alias ("envram_unset")));
+int envram_unset_func(const char *key) __attribute__ ((alias ("envram_unset")));
 
 /* Ralink */
 

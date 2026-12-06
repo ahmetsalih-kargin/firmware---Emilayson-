@@ -218,10 +218,11 @@ def test_done_list_mirrors_images(tmp_path):
         (images / n).write_text("")
     (images / "14.tar.gz").mkdir()               # not a file
     ws = eu.Workspace.create(str(tmp_path / "base"), ME)
-    path = ws.write_done_list(str(images))
-    assert open(path).read().split() == ["12.kernel", "12.tar.gz", "13.tar.gz"]
+    path, present = ws.write_done_list(str(images), "12.kernel")
+    assert present and open(path).read().split() == ["12.kernel"]
     ws2 = eu.Workspace.create(str(tmp_path / "base"), ME)
-    assert open(ws2.write_done_list(str(tmp_path / "none"))).read() == ""
+    path, present = ws2.write_done_list(str(tmp_path / "none"), "12.kernel")
+    assert not present and open(path).read() == ""
 
 
 # ----------------------------------------------------- environment / command
@@ -233,8 +234,7 @@ def test_child_env_is_a_whitelist(tmp_path):
             "HOME": "/root", "TMPDIR": "/tmp", "SUDO_USER": "ahmet", "PGPORT": "5433",
             "PGPASSFILE": "/root/.pgpass"}
     env = eu.child_env(base, ws, eu.Ident("firmae-extract", 999, 999))
-    assert env == {"PATH": "/usr/bin", "LANG": "C.UTF-8", "FIRMAE_DB_PASSWORD": "pw", "PGPORT": "5433",
-                   "FIRMAE_DB_PORT": "5433", "PGCONNECT_TIMEOUT": "30", "HOME": "/w/home",
+    assert env == {"PATH": "/usr/bin", "LANG": "C.UTF-8", "HOME": "/w/home",
                    "TMPDIR": "/w/tmp", "USER": "firmae-extract", "LOGNAME": "firmae-extract"}
     assert eu.child_env({}, ws, ME)["PATH"] == eu.DEFAULT_PATH
 
@@ -243,6 +243,15 @@ def test_setpriv_command():
     argv = eu.command("/usr/bin/setpriv", eu.Ident("u", 999, 998), ["python3", "x.py", "-nk"])
     assert argv == ["/usr/bin/setpriv", "--reuid=999", "--regid=998", "--init-groups",
                     "--no-new-privs", "--", "python3", "x.py", "-nk"]
+
+
+@pytest.mark.parametrize("env", [{}, {"FIRMAE_EXTRACT_USER": "  "}])
+def test_root_defaults_to_dedicated_account(monkeypatch, env):
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    assert eu.requested_user(env) == "firmae-extract"
+    assert eu.requested_user({"FIRMAE_EXTRACT_USER": "other"}) == "other"
+    monkeypatch.setattr(os, "geteuid", lambda: 1234)
+    assert eu.requested_user(env) == ""
 
 
 def test_lookup():
@@ -349,10 +358,12 @@ def test_collect_refuses_an_existing_symlink_and_leaves_it(tmp_path):
     assert victim.read_text() == "keep" and os.path.islink(str(images / "12.kernel"))
 
 
-def test_expected_names():
-    assert eu.expected_names(["12", "fw.bin_abc"], "-nk") == ["12.tar.gz", "fw.bin_abc.tar.gz"]
-    assert eu.expected_names(["12"], "-nf") == ["12.kernel"]
-    assert eu.expected_names(["", "../x", "a b"], "-nk") == []          # never a path or odd name
+def test_expected_name():
+    assert eu.expected_name("12", "-nk") == "12.tar.gz"
+    assert eu.expected_name("12", "-nf") == "12.kernel"
+    for invalid in ("", "../x", "a b", "fw.bin_abc"):
+        with pytest.raises(eu.ExtractUserError):
+            eu.expected_name(invalid, "-nk")
 
 
 @pytest.mark.parametrize("make", ["symlink", "hardlink", "fifo", "dir", "owner"])

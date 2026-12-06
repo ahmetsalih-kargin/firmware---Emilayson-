@@ -112,7 +112,6 @@ verify(){
 download(){
   name=${1##*/}
   dest=./binaries/${name}
-  tmp=./binaries/.${name}.part
   if [ -L "${dest}" ] || { [ -e "${dest}" ] && [ ! -f "${dest}" ]; }; then
     echo "ERROR: ${dest} exists and is not a regular file (or is a symlink); not touching it" >&2
     exit 1
@@ -132,13 +131,14 @@ download(){
          return 0 ;;
     esac
   fi
-  rm -f "${tmp}"
+  tmp=$(mktemp "./binaries/.${name}.XXXXXXXX.part")
   CURRENT_TMP=${tmp}
   if ! wget -O "${tmp}" "$1"; then
     rm -f "${tmp}"
     echo "ERROR: download failed: $1" >&2
     exit 1
   fi
+  chmod +r "${tmp}"
   rc=0
   verify "${tmp}" "${name}" || rc=$?
   case ${rc} in

@@ -5,7 +5,7 @@ from firmware.items import FirmwareImage
 from firmware.loader import FirmwareLoader
 
 import json
-import urlparse
+from urllib import parse as urlparse
 
 class ZyXELSpider(Spider):
     name = "zyxel"

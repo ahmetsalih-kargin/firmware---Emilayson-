@@ -18,7 +18,9 @@
 // Timeout for the semaphore
 #define IPC_TIMEOUT         1000
 // Mount point of the base NVRAM implementation.
+#ifndef MOUNT_POINT
 #define MOUNT_POINT         "/firmadyne/libnvram/"
+#endif
 // Location of NVRAM override values that are copied into the base NVRAM implementation.
 #define OVERRIDE_POINT      "/firmadyne/libnvram.override/"
 

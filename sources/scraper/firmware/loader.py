@@ -1,10 +1,10 @@
 from scrapy.loader import ItemLoader
-from scrapy.loader.processors import Identity, MapCompose, TakeFirst
+from itemloaders.processors import Identity, MapCompose, TakeFirst
 
 import datetime
 import re
 import string
-import urlparse
+from urllib import parse as urlparse
 
 
 class FirmwareLoader(ItemLoader):
@@ -35,17 +35,17 @@ class FirmwareLoader(ItemLoader):
 
     def find_date(self, text):
         for fmt in self.context.get("date_fmt", []):
-            fmt = "(" + re.escape(fmt).replace("\%b", "[a-zA-Z]{3}").replace("\%B", "[a-zA-Z]+").replace(
-                "\%m", "\d{1,2}").replace("\%d", "\d{1,2}").replace("\%y", "\d{2}").replace("\%Y", "\d{4}") + ")"
-            match = re.search(fmt, "".join(text).strip())
-            res = filter(lambda x: x, match.groups()) if match else None
-
-            if res:
-                return res[0]
-        return None
+            pattern = re.escape(fmt)
+            for token, regex in (("%b", "[a-zA-Z]{3}"), ("%B", "[a-zA-Z]+"),
+                                 ("%m", r"\d{1,2}"), ("%d", r"\d{1,2}"),
+                                 ("%y", r"\d{2}"), ("%Y", r"\d{4}")):
+                pattern = pattern.replace(token, regex)
+            match = re.search(pattern, "".join(text).strip())
+            if match:
+                return match.group()
 
     def clean(s):
-        return filter(lambda x: x in string.printable, s).replace("\r", "").replace("\n", "").replace(u"\xa0", " ").strip()
+        return "".join(x for x in s if x in string.printable and x not in "\r\n").strip()
 
     def fix_url(url, loader_context):
         if not urlparse.urlparse(url).netloc:

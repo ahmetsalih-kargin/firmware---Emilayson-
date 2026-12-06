@@ -7,7 +7,7 @@ from firmware.items import FirmwareImage
 from firmware.loader import FirmwareLoader
 
 import json
-import urlparse
+from urllib import parse as urlparse
 
 
 class TendaZHSpider(Spider):
@@ -29,7 +29,7 @@ class TendaZHSpider(Spider):
                     callback=self.parse_json)
 
     def parse_json(self, response):
-        json_response = json.loads(response.body_as_unicode())
+        json_response = json.loads(response.text)
         for entry in json_response:
             if "PC_Level" in entry:
                 if entry["PC_Level"] == "1" or entry["PC_Level"] == "2":

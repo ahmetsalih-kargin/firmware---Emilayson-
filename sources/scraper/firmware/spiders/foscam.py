@@ -10,7 +10,7 @@ class FoscamSpider(Spider):
     start_urls = [
         "http://www.foscam.com/download-center/firmware-downloads.html"]
 
-    def start_requests(self):
+    async def start(self):
         for url in self.start_urls:
             yield Request(url, cookies={'loginEmail': "@.com"}, dont_filter=True)
 

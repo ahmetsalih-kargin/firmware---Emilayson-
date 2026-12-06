@@ -411,6 +411,7 @@ def run_argv_of(dh, monkeypatch, privileged):
 def test_default_run_argv_is_the_narrowed_set(dh, monkeypatch):
     run, root = run_argv_of(dh, monkeypatch, None)
     assert run == ["docker", "run", "-dit", "--rm",
+                   "--label", "org.firmae.managed=true",
                    "-v", "%s:/work/FirmAE" % root, "-v", "/fw dir:/work/firmwares",
                    "--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN",
                    "--device", "/dev/loop-control", "--device", "/dev/net/tun",
@@ -430,6 +431,7 @@ def test_only_exactly_1_enables_privileged(dh, monkeypatch, value):
 def test_privileged_escape_hatch_restores_the_old_flags_exactly(dh, monkeypatch):
     run, root = run_argv_of(dh, monkeypatch, "1")
     assert run == ["docker", "run", "-dit", "--rm",
+                   "--label", "org.firmae.managed=true",
                    "-v", "/dev:/dev",
                    "-v", "%s:/work/FirmAE" % root, "-v", "/fw dir:/work/firmwares",
                    "--privileged=true",

@@ -4,7 +4,7 @@ from scrapy.http import Request, FormRequest, HtmlResponse
 from firmware.items import FirmwareImage
 from firmware.loader import FirmwareLoader
 
-import urlparse
+from urllib import parse as urlparse
 
 
 class BelkinSpider(Spider):
@@ -58,7 +58,7 @@ class BelkinSpider(Spider):
                 callback=self.parse_redirect)
 
     def parse_redirect(self, response):
-        for text in response.body.split('\''):
+        for text in response.text.split('\''):
             if "articles/" in text.lower() and "download/" in text.lower():
                 yield Request(
                     url=urlparse.urljoin(response.url, text),

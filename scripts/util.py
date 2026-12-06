@@ -4,6 +4,7 @@ import os
 import sys
 import psycopg2
 import hashlib
+from contextlib import closing, contextmanager
 
 
 def io_md5(target):
@@ -24,10 +25,10 @@ def db_port():
     return os.environ.get("FIRMAE_DB_PORT") or None
 
 
-def _connect(psql_ip):
+def _connect(psql_ip, **options):
     return psycopg2.connect(
         database="firmware", user="firmadyne", password=os.environ.get("FIRMAE_DB_PASSWORD", "firmadyne"), host=psql_ip,
-        port=db_port()
+        port=db_port(), **options
     )
 
 
@@ -57,6 +58,45 @@ def get_iid(infile, psql_ip):
         return image_id[0]
     else:
         return ""
+
+
+@contextmanager
+def _extraction_cursor(psql_ip):
+    # The parent holds the extraction lock during these short transactions.
+    with closing(_connect(psql_ip, connect_timeout=15)) as db, db, db.cursor() as cur:
+        cur.execute("SET LOCAL statement_timeout = '30s'")
+        yield cur
+
+
+def register_image(infile, brand, psql_ip):
+    """Reserve the ID for the root-owned copy before launching the extractor."""
+    digest = io_md5(infile)
+    with _extraction_cursor(psql_ip) as cur:
+        # Avoid consuming a new serial number at every stage or retry.
+        # ON CONFLICT also handles concurrent first registrations.
+        cur.execute("INSERT INTO brand (name) SELECT %s WHERE NOT EXISTS "
+                    "(SELECT 1 FROM brand WHERE name=%s) ON CONFLICT (name) DO NOTHING", (brand, brand))
+        cur.execute("INSERT INTO image (filename, brand_id, hash) "
+                    "SELECT %s, id, %s FROM brand WHERE name=%s "
+                    "AND NOT EXISTS (SELECT 1 FROM image WHERE hash=%s) ON CONFLICT (hash) DO NOTHING",
+                    (os.path.basename(infile), digest, brand, digest))
+        cur.execute("SELECT id FROM image WHERE hash=%s", (digest,))
+        row = cur.fetchone()
+        if row is None:
+            raise psycopg2.DatabaseError("image row missing after registration")
+        return str(row[0])
+
+
+def record_extraction(iid, psql_ip, *, version=None, completed=None):
+    with _extraction_cursor(psql_ip) as cur:
+        if version is not None:
+            cur.execute("UPDATE image SET kernel_version=%s WHERE id=%s", (version, iid))
+        if completed == "-nk":
+            cur.execute("UPDATE image SET rootfs_extracted=true WHERE id=%s", (iid,))
+        elif completed == "-nf":
+            cur.execute("UPDATE image SET kernel_extracted=true WHERE id=%s", (iid,))
+        if cur.rowcount != 1:
+            raise psycopg2.DatabaseError("image row missing while recording extraction")
 
 
 def get_brand(infile, psql_ip):

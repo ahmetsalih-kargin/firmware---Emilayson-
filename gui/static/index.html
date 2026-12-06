@@ -1,0 +1,806 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="firmae-csrf" content="__FIRMAE_CSRF_TOKEN__" />
+  <title>FirmAE — Firmware Emulation &amp; Analysis Studio</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand-header">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="26" height="26" fill="none">
+            <rect x="3" y="3" width="22" height="22" rx="6" stroke="currentColor" stroke-width="2"/>
+            <rect x="8" y="8" width="12" height="12" rx="2.5" fill="currentColor" fill-opacity="0.22" stroke="currentColor" stroke-width="1.6"/>
+            <circle cx="14" cy="14" r="2.2" fill="currentColor"/>
+            <path d="M9 1v2M14 1v2M19 1v2M9 25v2M14 25v2M19 25v2M1 9h2M1 14h2M1 19h2M25 9h2M25 14h2M25 19h2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">FirmAE</div>
+          <div class="brand-subtitle" data-i18n="app.subtitle">Firmware Emülasyon Stüdyosu</div>
+        </div>
+      </div>
+
+      <nav class="nav-menu" aria-label="Main navigation">
+        <button class="nav-item active" data-tab="dashboard">
+          <span class="nav-icon">◈</span>
+          <span data-i18n="nav.dashboard">Genel Bakış</span>
+        </button>
+        <button class="nav-item" data-tab="run">
+          <span class="nav-icon">▶</span>
+          <span data-i18n="nav.run">Emülasyon &amp; Konsol</span>
+          <span class="nav-badge hidden" id="navActiveJobs">0</span>
+        </button>
+        <button class="nav-item" data-tab="emulations">
+          <span class="nav-icon">◫</span>
+          <span data-i18n="nav.emulations">Emülasyon Geçmişi</span>
+          <span class="nav-badge muted" id="navScratchCount">0</span>
+        </button>
+        <button class="nav-item" data-tab="hwreport">
+          <span class="nav-icon">⛨</span>
+          <span data-i18n="nav.hwreport">Donanım Raporu</span>
+        </button>
+        <button class="nav-item" data-tab="docker">
+          <span class="nav-icon">⬡</span>
+          <span data-i18n="nav.docker">Docker &amp; Konteyner</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <span class="nav-icon">⚙</span>
+          <span data-i18n="nav.settings">Ayarlar (firmae.config)</span>
+        </button>
+        <button class="nav-item" data-tab="guide">
+          <span class="nav-icon">✦</span>
+          <span data-i18n="nav.guide">Başlangıç Rehberi</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="env-mini" id="sidebarEnvStatus">
+          <span class="dot dot-muted"></span>
+          <span data-i18n="status.loading">Yükleniyor...</span>
+        </div>
+        <div class="version-line">
+          <span>GUI v<span id="guiVersion">1.0.0</span></span>
+          <span>127.0.0.1</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="pageTitle" data-i18n="nav.dashboard">Genel Bakış</h1>
+          <span class="workspace-chip" id="workspaceChip" title="FirmAE workspace"></span>
+        </div>
+        <div class="topbar-right">
+          <button class="btn btn-ghost btn-sm" id="btnRefreshAll">
+            <span>↻</span>
+            <span data-i18n="common.refresh">Yenile</span>
+          </button>
+          <div class="lang-switch" role="group" aria-label="Language">
+            <button class="lang-btn active" data-lang="tr">TR</button>
+            <button class="lang-btn" data-lang="en">EN</button>
+          </div>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- ===================== DASHBOARD ===================== -->
+        <section class="tab-panel active" id="tab-dashboard">
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label" data-i18n="kpi.firmwares">Firmware Dosyaları</div>
+              <div class="kpi-value" id="kpiFirmwares">0</div>
+              <div class="kpi-sub" data-i18n="kpi.firmwaresSub">firmwares/ dizini</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label" data-i18n="kpi.emulations">Toplam Emülasyon</div>
+              <div class="kpi-value" id="kpiScratch">0</div>
+              <div class="kpi-sub" data-i18n="kpi.emulationsSub">scratch/&lt;IID&gt; kaydı</div>
+            </div>
+            <div class="kpi-card accent-green">
+              <div class="kpi-label" data-i18n="kpi.webReachable">Web Erişilebilir</div>
+              <div class="kpi-value" id="kpiWeb">0</div>
+              <div class="kpi-sub" data-i18n="kpi.webReachableSub">Başarılı web servisi</div>
+            </div>
+            <div class="kpi-card accent-cyan">
+              <div class="kpi-label" data-i18n="kpi.activeJobs">Aktif İşlemler</div>
+              <div class="kpi-value" id="kpiJobs">0</div>
+              <div class="kpi-sub" data-i18n="kpi.activeJobsSub">Çalışan pipeline / build</div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h2 data-i18n="dash.envTitle">Ortam &amp; Hazırlık Durumu</h2>
+                <div class="toolbar">
+                  <button class="btn btn-ghost btn-sm" id="btnOpenGuide" data-i18n="dash.openGuide">✦ İlk Kullanım Rehberi</button>
+                  <button class="btn btn-primary btn-sm" id="btnQuickRun" data-i18n="dash.quickRun">+ Yeni Emülasyon</button>
+                </div>
+              </div>
+              <div class="checklist" id="envChecklist"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2 data-i18n="dash.recentJobs">Son Çalıştırılan İşler</h2>
+                <button class="btn btn-ghost btn-sm" id="btnGoConsole" data-i18n="dash.openConsole">Konsolu Aç</button>
+              </div>
+              <div id="dashJobsList" class="compact-list"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 data-i18n="dash.recentEmulations">Son Emülasyon Sonuçları (scratch/)</h2>
+              <button class="btn btn-ghost btn-sm" id="btnGoEmulations" data-i18n="dash.viewAll">Tümünü Gör</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>IID</th>
+                    <th data-i18n="col.brand">Marka</th>
+                    <th data-i18n="col.firmware">Firmware</th>
+                    <th data-i18n="col.arch">Mimari</th>
+                    <th data-i18n="col.network">Ağ / Web</th>
+                    <th data-i18n="col.hw">Donanım Profili</th>
+                    <th data-i18n="col.action">İşlem</th>
+                  </tr>
+                </thead>
+                <tbody id="dashScratchBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===================== RUN & LIVE CONSOLE ===================== -->
+        <section class="tab-panel" id="tab-run">
+          <div class="run-layout">
+            <!-- Launch Form -->
+            <div class="card launch-card">
+              <div class="card-header">
+                <h2 data-i18n="run.title">Emülasyon Başlat</h2>
+              </div>
+
+              <form id="runForm" class="form-stack">
+                <!-- Runner -->
+                <div class="field">
+                  <label data-i18n="run.runner">Çalıştırma Ortamı</label>
+                  <div class="segmented" id="runnerToggle">
+                    <button type="button" class="seg-btn active" data-runner="local" data-i18n="run.runnerLocal">Yerel / WSL2 (run.sh)</button>
+                    <button type="button" class="seg-btn" data-runner="docker" data-i18n="run.runnerDocker">Docker (docker-helper)</button>
+                  </div>
+                  <div class="field-hint" id="runnerHint"></div>
+                </div>
+
+                <!-- Mode -->
+                <div class="field">
+                  <label data-i18n="run.mode">Mod</label>
+                  <div class="mode-grid" id="modeGrid">
+                    <button type="button" class="mode-pill active" data-mode="check">
+                      <strong>Check</strong><span>-c</span>
+                    </button>
+                    <button type="button" class="mode-pill" data-mode="run">
+                      <strong>Run</strong><span>-r</span>
+                    </button>
+                    <button type="button" class="mode-pill" data-mode="boot">
+                      <strong>Boot</strong><span>-b</span>
+                    </button>
+                  </div>
+                  <div class="field-hint" id="modeHint"></div>
+                </div>
+
+                <!-- Firmware selection + upload -->
+                <div class="field">
+                  <div class="label-row">
+                    <label for="firmwareSelect" data-i18n="run.firmware">Firmware Dosyası</label>
+                    <button type="button" class="link-btn" id="btnDeleteSelectedFw" data-i18n="run.deleteFw">Seçiliyi Sil</button>
+                  </div>
+                  <select id="firmwareSelect" class="input"></select>
+
+                  <div class="dropzone" id="uploadDropzone">
+                    <input type="file" id="firmwareFileInput" class="hidden" />
+                    <div class="dropzone-text">
+                      <strong data-i18n="run.uploadTitle">Firmware Yükle</strong>
+                      <span data-i18n="run.uploadHint">Dosyayı buraya sürükleyin veya tıklayıp seçin (.bin, .zip, .tar, .img, .chk...)</span>
+                    </div>
+                    <div class="upload-progress hidden" id="uploadProgressWrap">
+                      <div class="progress-bar"><div class="progress-fill" id="uploadProgressFill"></div></div>
+                      <span id="uploadProgressText">0%</span>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Brand -->
+                <div class="field">
+                  <label for="brandInput" data-i18n="run.brand">Marka (Brand)</label>
+                  <input type="text" id="brandInput" class="input" value="dlink" placeholder="dlink, tp-link, netgear, auto..." />
+                  <div class="chip-row" id="brandChips">
+                    <button type="button" class="chip" data-brand="dlink">dlink</button>
+                    <button type="button" class="chip" data-brand="tp-link">tp-link</button>
+                    <button type="button" class="chip" data-brand="netgear">netgear</button>
+                    <button type="button" class="chip" data-brand="asus">asus</button>
+                    <button type="button" class="chip" data-brand="belkin">belkin</button>
+                    <button type="button" class="chip" data-brand="trendnet">trendnet</button>
+                    <button type="button" class="chip" data-brand="linksys">linksys</button>
+                    <button type="button" class="chip" data-brand="tenda">tenda</button>
+                    <button type="button" class="chip" data-brand="auto">auto</button>
+                  </div>
+                </div>
+
+                <!-- Advanced options -->
+                <details class="advanced-box">
+                  <summary data-i18n="run.advanced">Gelişmiş Seçenekler (Hardware Profile, hwmock, Timeout, Docker)</summary>
+                  <div class="advanced-inner">
+                    <label class="toggle-row">
+                      <input type="checkbox" id="optHwprofile" checked />
+                      <span>
+                        <strong>FIRMAE_HWPROFILE</strong>
+                        <small data-i18n="run.hwprofileHint">Donanım bağımlılık profili oluştur (hw_profile.json)</small>
+                      </span>
+                    </label>
+
+                    <label class="toggle-row">
+                      <input type="checkbox" id="optHwmock" />
+                      <span>
+                        <strong>FIRMAE_HWMOCK</strong>
+                        <small data-i18n="run.hwmockHint">libhwmock önyüklemesi (binaries/libhwmock.so.&lt;arch&gt; gerekir)</small>
+                      </span>
+                    </label>
+
+                    <div class="field hidden" id="hwmockConfWrap">
+                      <label for="optHwmockConf">FIRMAE_HWMOCK_CONF</label>
+                      <select id="optHwmockConf" class="input"></select>
+                    </div>
+
+                    <div class="grid-2-tight">
+                      <div class="field">
+                        <label for="optToTar2db">TIMEOUT_TAR2DB (s)</label>
+                        <input type="number" id="optToTar2db" class="input" min="0" max="604800" placeholder="3600" />
+                      </div>
+                      <div class="field">
+                        <label for="optToImage">TIMEOUT_IMAGE (s)</label>
+                        <input type="number" id="optToImage" class="input" min="0" max="604800" placeholder="3600" />
+                      </div>
+                      <div class="field">
+                        <label for="optToNetwork">TIMEOUT_NETWORK (s)</label>
+                        <input type="number" id="optToNetwork" class="input" min="0" max="604800" placeholder="auto" />
+                      </div>
+                      <div class="field">
+                        <label for="optToHwprofile">TIMEOUT_HWPROFILE (s)</label>
+                        <input type="number" id="optToHwprofile" class="input" min="0" max="604800" placeholder="300" />
+                      </div>
+                    </div>
+
+                    <div class="field">
+                      <label for="optDbPort">FIRMAE_DB_PORT</label>
+                      <input type="number" id="optDbPort" class="input" min="1" max="65535" placeholder="5432" />
+                    </div>
+
+                    <div id="dockerOptsGroup" class="hidden">
+                      <label class="toggle-row">
+                        <input type="checkbox" id="optDockerApparmor" />
+                        <span>
+                          <strong>FIRMAE_DOCKER_APPARMOR=unconfined</strong>
+                          <small data-i18n="run.apparmorHint">AppArmor aktif Docker daemon üzerinde mount için gerekli</small>
+                        </span>
+                      </label>
+                      <label class="toggle-row">
+                        <input type="checkbox" id="optDockerPrivileged" />
+                        <span>
+                          <strong>FIRMAE_DOCKER_PRIVILEGED=1</strong>
+                          <small data-i18n="run.privHint">Eski --privileged modu (daha düşük izolasyon)</small>
+                        </span>
+                      </label>
+                    </div>
+
+                    <div class="field hidden" id="wslDistroWrap">
+                      <label for="optWslDistro" data-i18n="run.wslDistro">WSL Dağıtımı</label>
+                      <select id="optWslDistro" class="input"></select>
+                    </div>
+                  </div>
+                </details>
+
+                <div class="form-actions">
+                  <button type="submit" class="btn btn-primary btn-lg" id="btnStartJob">
+                    <span>▶</span>
+                    <span data-i18n="run.start">Emülasyonu Başlat</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+
+            <!-- Live Console -->
+            <div class="card console-card">
+              <div class="card-header console-header">
+                <div class="console-title-row">
+                  <h2 data-i18n="console.title">Canlı Pipeline Konsolu</h2>
+                  <select id="jobSelector" class="input input-sm"></select>
+                </div>
+                <div class="console-actions">
+                  <button class="btn btn-danger btn-sm hidden" id="btnStopJob" data-i18n="console.stop">■ Durdur</button>
+                  <button class="btn btn-accent btn-sm hidden" id="btnInspectJobIid" data-i18n="console.inspectIid">IID İncele</button>
+                  <button class="btn btn-ghost btn-sm" id="btnCopyConsole" data-i18n="console.copy">Kopyala</button>
+                  <button class="btn btn-ghost btn-sm" id="btnDownloadConsole" data-i18n="console.download">İndir</button>
+                </div>
+              </div>
+
+              <!-- Pipeline Stage Stepper -->
+              <div class="stepper" id="stageStepper">
+                <div class="step" data-stage="extract"><span>1</span><small>Extract</small></div>
+                <div class="step" data-stage="arch"><span>2</span><small>Arch</small></div>
+                <div class="step" data-stage="image"><span>3</span><small>Image</small></div>
+                <div class="step" data-stage="hwprofile"><span>4</span><small>HW Profile</small></div>
+                <div class="step" data-stage="network"><span>5</span><small>Network</small></div>
+                <div class="step" data-stage="check"><span>6</span><small>Web / Mode</small></div>
+              </div>
+
+              <div class="console-meta" id="consoleMeta">
+                <span class="pill pill-muted" id="jobStatusPill" data-i18n="console.idle">Beklemede</span>
+                <span class="meta-kv hidden" id="jobExitInfo"></span>
+                <span class="meta-kv hidden" id="jobDurationInfo"></span>
+                <div class="console-filter-wrap">
+                  <input type="text" id="consoleFilter" class="input input-sm" data-i18n-placeholder="console.filter" placeholder="Log ara..." />
+                  <label class="checkbox-inline">
+                    <input type="checkbox" id="autoScrollCheck" checked />
+                    <span data-i18n="console.autoscroll">Oto-kaydır</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="terminal" id="consoleOutput" role="log" aria-live="polite">
+                <div class="terminal-empty" data-i18n="console.empty">Henüz aktif bir işlem yok. Soldan bir firmware seçip emülasyonu başlatın.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===================== EMULATIONS HISTORY (scratch/) ===================== -->
+        <section class="tab-panel" id="tab-emulations">
+          <div class="card">
+            <div class="card-header">
+              <h2 data-i18n="emu.title">Emülasyon Geçmişi (scratch/&lt;IID&gt;)</h2>
+              <div class="toolbar">
+                <input type="text" id="emuSearch" class="input input-sm" data-i18n-placeholder="emu.search" placeholder="IID, marka veya firmware ara..." />
+                <select id="emuFilterWeb" class="input input-sm">
+                  <option value="all" data-i18n="emu.filterAll">Tüm Sonuçlar</option>
+                  <option value="web" data-i18n="emu.filterWeb">Web Erişilebilir</option>
+                  <option value="fail" data-i18n="emu.filterFail">Web Erişilemiyor</option>
+                  <option value="hwfail" data-i18n="emu.filterHwFail">Donanım Hatası Olanlar</option>
+                </select>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>IID</th>
+                    <th data-i18n="col.brand">Marka</th>
+                    <th data-i18n="col.firmware">Firmware</th>
+                    <th data-i18n="col.arch">Mimari</th>
+                    <th>IP / hostfwd</th>
+                    <th>Ping</th>
+                    <th>Web</th>
+                    <th data-i18n="col.hw">Donanım Profili</th>
+                    <th data-i18n="col.action">İşlem</th>
+                  </tr>
+                </thead>
+                <tbody id="emuTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- IID Inspector Detail Card -->
+          <div class="card hidden" id="iidInspectorCard">
+            <div class="card-header">
+              <div>
+                <h2 id="inspectorTitle">IID #—</h2>
+                <div class="muted-sub" id="inspectorSubtitle"></div>
+              </div>
+              <button class="btn btn-ghost btn-sm" id="btnCloseInspector">✕</button>
+            </div>
+
+            <div class="inspector-badges" id="inspectorBadges"></div>
+            <div class="inspector-links hidden" id="inspectorLinks"></div>
+            <div class="inspector-timings hidden" id="inspectorTimings"></div>
+
+            <div class="sub-tabs" id="inspectorSubTabs">
+              <button class="sub-tab active" data-subtab="hw" data-i18n="emu.tabHw">Donanım Profili (hw_profile.json)</button>
+              <button class="sub-tab" data-subtab="logs" data-i18n="emu.tabLogs">Log Dosyaları</button>
+            </div>
+
+            <!-- HW Profile view -->
+            <div id="inspectorPaneHw" class="sub-pane active">
+              <div id="hwSummaryBar" class="hw-summary-bar"></div>
+              <div id="hwPeripheralGrid" class="hw-grid"></div>
+            </div>
+
+            <!-- Logs view -->
+            <div id="inspectorPaneLogs" class="sub-pane">
+              <div class="log-viewer-layout">
+                <div class="log-file-list" id="inspectorLogList"></div>
+                <div class="log-file-content">
+                  <div class="log-toolbar">
+                    <span class="mono" id="activeLogName">—</span>
+                    <div class="toolbar">
+                      <input type="text" id="logSearchInput" class="input input-sm" data-i18n-placeholder="console.filter" placeholder="Log ara..." />
+                      <button class="btn btn-ghost btn-sm" id="btnDownloadLog" data-i18n="console.download">İndir</button>
+                    </div>
+                  </div>
+                  <pre class="log-pre" id="activeLogPre"></pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===================== HARDWARE REPORT ===================== -->
+        <section class="tab-panel" id="tab-hwreport">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 data-i18n="hwr.title">Toplu Donanım Bağımlılık Raporu</h2>
+                <div class="muted-sub" data-i18n="hwr.subtitle">scratch/&lt;IID&gt;/hw_profile.json dosyalarının toplu özeti (firmae.hwreport ile uyumlu)</div>
+              </div>
+              <div class="toolbar">
+                <button class="btn btn-ghost btn-sm" id="btnExportHwJson">JSON</button>
+                <button class="btn btn-ghost btn-sm" id="btnExportHwCsv">CSV</button>
+                <button class="btn btn-ghost btn-sm" id="btnExportHwMd">Markdown</button>
+              </div>
+            </div>
+
+            <div class="kpi-grid kpi-compact" id="hwrKpis"></div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th data-i18n="hwr.peripheral">Çevre Birimi</th>
+                    <th>failing</th>
+                    <th>unsupported</th>
+                    <th>mocked</th>
+                    <th>covered</th>
+                    <th>referenced</th>
+                    <th>not-referenced</th>
+                  </tr>
+                </thead>
+                <tbody id="hwrMatrixBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ===================== DOCKER ===================== -->
+        <section class="tab-panel" id="tab-docker">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h2 data-i18n="docker.envTitle">Docker Ortam Durumu</h2>
+                <button class="btn btn-primary btn-sm" id="btnBuildDocker" data-i18n="docker.buildImage">fcore:24.04 Oluştur (docker-init.sh)</button>
+              </div>
+              <div id="dockerStatusList" class="checklist"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h2 data-i18n="docker.guideTitle">Güvenlik &amp; Çalıştırma Notları</h2>
+              </div>
+              <ul class="info-list" id="dockerNotes">
+                <li data-i18n="docker.note1">Varsayılan mod --privileged olmadan daraltılmış yetkilerle (SYS_ADMIN, NET_ADMIN, /dev/net/tun, loop) çalışır.</li>
+                <li data-i18n="docker.note2">AppArmor aktif sistemlerde FIRMAE_DOCKER_APPARMOR=unconfined gerekebilir.</li>
+                <li data-i18n="docker.note3">Windows üzerinde Docker Desktop WSL2 entegrasyonunun aktif olduğundan emin olun.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 data-i18n="docker.containers">FirmAE Konteynerleri</h2>
+              <button class="btn btn-ghost btn-sm" id="btnRefreshDocker" data-i18n="common.refresh">Yenile</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th data-i18n="docker.colName">Ad</th>
+                    <th data-i18n="docker.colImage">İmaj</th>
+                    <th data-i18n="docker.colState">Durum</th>
+                    <th data-i18n="col.action">İşlemler</th>
+                  </tr>
+                </thead>
+                <tbody id="dockerContainersBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card hidden" id="dockerLogsCard">
+            <div class="card-header">
+              <h2 id="dockerLogsTitle">Container Logs</h2>
+              <button class="btn btn-ghost btn-sm" id="btnCloseDockerLogs">✕</button>
+            </div>
+            <pre class="log-pre" id="dockerLogsPre"></pre>
+          </div>
+        </section>
+
+        <!-- ===================== SETTINGS (firmae.config) ===================== -->
+        <section class="tab-panel" id="tab-settings">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2 data-i18n="cfg.title">FirmAE Yapılandırması (firmae.config)</h2>
+                <div class="muted-sub" data-i18n="cfg.subtitle">5 arbitration tekniğini ve zaman aşımı değerlerini güvenli şekilde düzenleyin.</div>
+              </div>
+              <button class="btn btn-primary" id="btnSaveConfig" data-i18n="cfg.save">Ayarları Kaydet</button>
+            </div>
+
+            <form id="configForm" class="settings-grid">
+              <div class="settings-section">
+                <h3 data-i18n="cfg.arbitrations">Arbitration Teknikleri</h3>
+                <div class="toggle-list">
+                  <label class="switch-card">
+                    <div>
+                      <strong>FIRMAE_BOOT</strong>
+                      <p data-i18n="cfg.bootDesc">Boot arbitration — init ve açılış hatalarını gidermek için otomatik düzeltmeler uygular.</p>
+                    </div>
+                    <input type="checkbox" id="cfgBoot" />
+                  </label>
+                  <label class="switch-card">
+                    <div>
+                      <strong>FIRMAE_NET</strong>
+                      <p data-i18n="cfg.netDesc">Network arbitration — ağ arayüzlerini, IP ve köprü yapılandırmalarını çıkarır.</p>
+                    </div>
+                    <input type="checkbox" id="cfgNet" />
+                  </label>
+                  <label class="switch-card">
+                    <div>
+                      <strong>FIRMAE_NVRAM</strong>
+                      <p data-i18n="cfg.nvramDesc">NVRAM arbitration — libnvram ile varsayılan/eksik NVRAM anahtarlarını taklit eder.</p>
+                    </div>
+                    <input type="checkbox" id="cfgNvram" />
+                  </label>
+                  <label class="switch-card">
+                    <div>
+                      <strong>FIRMAE_KERNEL</strong>
+                      <p data-i18n="cfg.kernelDesc">Kernel arbitration — uyumlu çekirdek (vmlinux.4) ve sistem çağrısı yamalarını kullanır.</p>
+                    </div>
+                    <input type="checkbox" id="cfgKernel" />
+                  </label>
+                  <label class="switch-card">
+                    <div>
+                      <strong>FIRMAE_ETC</strong>
+                      <p data-i18n="cfg.etcDesc">Diğer arbitration'lar — genişletilmiş zaman aşımı (360s) ve ek emülasyon iyileştirmeleri.</p>
+                    </div>
+                    <input type="checkbox" id="cfgEtc" />
+                  </label>
+                </div>
+              </div>
+
+              <div class="settings-section">
+                <h3 data-i18n="cfg.timeouts">Zaman Aşımları &amp; Veritabanı</h3>
+                <div class="form-stack">
+                  <div class="field">
+                    <label for="cfgTimeout" data-i18n="cfg.timeoutLabel">TIMEOUT (saniye)</label>
+                    <input type="number" id="cfgTimeout" class="input" min="10" max="86400" />
+                    <div class="field-hint" data-i18n="cfg.timeoutHint">İlk ağ çıkarımı (initial emulation) bekleme süresi.</div>
+                  </div>
+                  <div class="field">
+                    <label for="cfgCheckTimeout" data-i18n="cfg.checkTimeoutLabel">CHECK_TIMEOUT (saniye)</label>
+                    <input type="number" id="cfgCheckTimeout" class="input" min="10" max="86400" />
+                    <div class="field-hint" data-i18n="cfg.checkTimeoutHint">Emülasyon doğrulama (check_emulation) süresi.</div>
+                  </div>
+                  <div class="field">
+                    <label for="cfgPsqlIp" data-i18n="cfg.psqlLabel">PSQL_IP (Yerel mod)</label>
+                    <input type="text" id="cfgPsqlIp" class="input" />
+                    <div class="field-hint" data-i18n="cfg.psqlHint">PostgreSQL sunucu adresi (varsayılan: 127.0.0.1; Docker modunda 172.17.0.1).</div>
+                  </div>
+                </div>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- ===================== GETTING STARTED GUIDE ===================== -->
+        <section class="tab-panel" id="tab-guide">
+          <div class="card guide-hero">
+            <div class="guide-hero-top">
+              <div>
+                <span class="pill pill-cyan" data-i18n="guide.badge">İlk Kullanım Rehberi</span>
+                <h2 class="guide-hero-title" data-i18n="guide.heroTitle">FirmAE'ye Hoş Geldin — Adım Adım Başlangıç</h2>
+                <p class="guide-hero-desc" data-i18n="guide.heroDesc">
+                  FirmAE, IoT cihazlarının (modem, router, IP kamera vb.) firmware dosyalarını otomatik olarak çıkarıp QEMU içinde çalıştırmanı ve güvenlik analizi yapmanı sağlar. Aşağıdaki 5 adımı takip ederek ilk emülasyonunu birkaç dakikada başlatabilirsin.
+                </p>
+              </div>
+              <div class="guide-hero-actions">
+                <button class="btn btn-primary" id="btnGuideJumpRun" data-i18n="guide.ctaRun">▶ Emülasyon Ekranına Git</button>
+                <button class="btn btn-ghost" id="btnGuideJumpDocker" data-i18n="guide.ctaDocker">⬡ Docker Durumuna Bak</button>
+              </div>
+            </div>
+            <div class="guide-live-bar" id="guideLiveBar"></div>
+          </div>
+
+          <div class="guide-steps">
+            <!-- Step 1 -->
+            <div class="card guide-step-card">
+              <div class="guide-step-head">
+                <div class="step-num">1</div>
+                <div>
+                  <h3 data-i18n="guide.s1Title">Ortamı Hazırla (Tek Seferlik Kurulum)</h3>
+                  <p class="muted-sub" data-i18n="guide.s1Sub">FirmAE Linux tabanlı QEMU + PostgreSQL kullanır. İki yoldan birini seçebilirsin:</p>
+                </div>
+                <span class="pill pill-muted" id="guideStep1Badge">—</span>
+              </div>
+
+              <div class="grid-2 guide-options">
+                <div class="guide-option-box">
+                  <strong data-i18n="guide.s1OptA">Seçenek A: WSL2 / Ubuntu (Yerel Mod)</strong>
+                  <p data-i18n="guide.s1OptADesc">WSL2 Ubuntu terminalinde proje klasörüne girip çekirdek/binary dosyalarını indir ve kurulumu yap:</p>
+                  <div class="code-box">
+                    <code id="cmdSetupLocal">./download.sh &amp;&amp; PIP_BREAK_SYSTEM_PACKAGES=1 ./install.sh &amp;&amp; ./init.sh</code>
+                    <button type="button" class="btn btn-ghost btn-sm btn-copy-cmd" data-copy-target="cmdSetupLocal" data-i18n="console.copy">Kopyala</button>
+                  </div>
+                </div>
+                <div class="guide-option-box">
+                  <strong data-i18n="guide.s1OptB">Seçenek B: Docker Modu (İzole Ortam)</strong>
+                  <p data-i18n="guide.s1OptBDesc">Host sistemine paket kurmadan fcore:24.04 konteyner imajını oluştur (Docker &amp; Konteyner sekmesinden tek tıkla da yapılabilir):</p>
+                  <div class="code-box">
+                    <code id="cmdSetupDocker">./download.sh &amp;&amp; ./docker-init.sh</code>
+                    <button type="button" class="btn btn-ghost btn-sm btn-copy-cmd" data-copy-target="cmdSetupDocker" data-i18n="console.copy">Kopyala</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Step 2 -->
+            <div class="card guide-step-card">
+              <div class="guide-step-head">
+                <div class="step-num">2</div>
+                <div>
+                  <h3 data-i18n="guide.s2Title">Test Edeceğin Firmware Dosyasını Yükle</h3>
+                  <p class="muted-sub" data-i18n="guide.s2Sub">Üretici sitesinden indirdiğin .zip, .bin, .img, .tar veya .chk uzantılı firmware dosyasını ekle.</p>
+                </div>
+                <span class="pill pill-muted" id="guideStep2Badge">—</span>
+              </div>
+              <ul class="guide-bullets">
+                <li data-i18n="guide.s2b1">Sol menüden <strong>Emülasyon &amp; Konsol</strong> sekmesine geç ve <strong>Firmware Yükle</strong> alanına dosyanı sürükleyip bırak (veya <code>firmwares/</code> klasörüne kopyala).</li>
+                <li data-i18n="guide.s2b2">Örnek bir cihazla hemen denemek istersen D-Link DIR-868L örnek firmware'ini indirebilirsin:</li>
+              </ul>
+              <div class="code-box">
+                <code id="cmdSampleFw">wget -P firmwares/ https://github.com/pr0v3rbs/FirmAE/releases/download/v1.0/DIR-868L_fw_revB_2-05b02_eu_multi_20161117.zip</code>
+                <button type="button" class="btn btn-ghost btn-sm btn-copy-cmd" data-copy-target="cmdSampleFw" data-i18n="console.copy">Kopyala</button>
+              </div>
+            </div>
+
+            <!-- Step 3 -->
+            <div class="card guide-step-card">
+              <div class="guide-step-head">
+                <div class="step-num">3</div>
+                <div>
+                  <h3 data-i18n="guide.s3Title">İlk Emülasyonu Check (-c) Modunda Başlat</h3>
+                  <p class="muted-sub" data-i18n="guide.s3Sub">Yeni bir firmware için her zaman önce <strong>Check (-c)</strong> modu ile ağ ve web erişimini doğrula.</p>
+                </div>
+                <button class="btn btn-accent btn-sm" id="btnGuideTryCheck" data-i18n="guide.s3Btn">Check Modunu Aç →</button>
+              </div>
+              <ol class="guide-ordered">
+                <li data-i18n="guide.s3o1"><strong>Çalıştırma Ortamı:</strong> WSL2/Linux üzerinde kurduysan <em>Yerel / WSL2</em>, Docker imajı oluşturduysan <em>Docker</em> seç.</li>
+                <li data-i18n="guide.s3o2"><strong>Mod:</strong> <em>Check (-c)</em> seçili olsun (rootfs çıkarır, mimariyi bulur, QEMU imajı kurar, ağı test eder ve temizce kapanır).</li>
+                <li data-i18n="guide.s3o3"><strong>Marka (Brand):</strong> Cihaz markasını seç veya yaz (ör. <code>dlink</code>, <code>tp-link</code>, <code>netgear</code>, <code>asus</code>; emin değilsen <code>auto</code>).</li>
+                <li data-i18n="guide.s3o4"><strong>Emülasyonu Başlat</strong> butonuna tıkla. Sağdaki <strong>Canlı Pipeline Konsolu</strong> aşamaları (Extract → Arch → Image → HW Profile → Network → Web) anlık olarak gösterir.</li>
+              </ol>
+            </div>
+
+            <!-- Step 4 -->
+            <div class="card guide-step-card">
+              <div class="guide-step-head">
+                <div class="step-num">4</div>
+                <div>
+                  <h3 data-i18n="guide.s4Title">Sonuçları, Web Arayüzünü ve Donanım Profilini İncele</h3>
+                  <p class="muted-sub" data-i18n="guide.s4Sub">İşlem bittiğinde konsoldaki <strong>IID İncele</strong> butonuna veya <strong>Emülasyon Geçmişi</strong> sekmesine tıkla.</p>
+                </div>
+                <button class="btn btn-ghost btn-sm" id="btnGuideJumpEmu" data-i18n="guide.s4Btn">Geçmişi Gör →</button>
+              </div>
+              <div class="guide-legend-grid">
+                <div class="legend-item">
+                  <span class="pill pill-green">Web OK / covered</span>
+                  <small data-i18n="guide.legOk">Emüle edilen web arayüzü erişilebilir veya çevre birimi FirmAE tarafından destekleniyor (libnvram, nandsim, UART).</small>
+                </div>
+                <div class="legend-item">
+                  <span class="pill pill-cyan">referenced / hostfwd</span>
+                  <small data-i18n="guide.legRef">Çevre birimi firmware'de geçiyor ama hata görülmedi. DHCP modunda web arayüzü <code>127.0.0.1:&lt;port&gt;</code> üzerinden açılır.</small>
+                </div>
+                <div class="legend-item">
+                  <span class="pill pill-rose">failing</span>
+                  <small data-i18n="guide.legFail">Seri logda bu donanım (GPIO, watchdog vb.) yüzünden çalışma zamanı hatası tespit edildi.</small>
+                </div>
+                <div class="legend-item">
+                  <span class="pill pill-violet">mocked (libhwmock)</span>
+                  <small data-i18n="guide.legMock">FIRMAE_HWMOCK=1 ile sahte yanıt verildi. Gerçek donanım emülasyonu yerine geçici atlatmadır.</small>
+                </div>
+              </div>
+            </div>
+
+            <!-- Step 5 -->
+            <div class="card guide-step-card">
+              <div class="guide-step-head">
+                <div class="step-num">5</div>
+                <div>
+                  <h3 data-i18n="guide.s5Title">Diğer Modlar ve İleri Analiz</h3>
+                  <p class="muted-sub" data-i18n="guide.s5Sub">Check (-c) başarılı olduktan sonra ihtiyacına göre aşağıdaki modları kullanabilirsin:</p>
+                </div>
+              </div>
+              <div class="guide-modes-grid">
+                <div class="guide-mode-card">
+                  <div class="mono"><strong>Run (-r)</strong></div>
+                  <p data-i18n="guide.mRun">Emülasyonu açık bırakır. Cihazın web yönetim paneline tarayıcıdan bağlanıp manuel test yapabilirsin.</p>
+                </div>
+                <div class="guide-mode-card">
+                  <div class="mono"><strong>Boot (-b)</strong></div>
+                  <p data-i18n="guide.mBoot">QEMU çekirdek açılış hata ayıklaması yapar (yalnızca Yerel / WSL2 modunda kullanılabilir).</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- Troubleshooting / Exit Codes -->
+            <div class="card">
+              <div class="card-header">
+                <h2 data-i18n="guide.errTitle">Sık Karşılaşılan Çıkış Kodları ve Çözümleri</h2>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th data-i18n="guide.colCode">Kod</th>
+                      <th data-i18n="guide.colMeaning">Anlamı</th>
+                      <th data-i18n="guide.colFix">Ne Yapmalısın?</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td class="mono"><span class="pill pill-amber">3 · PRIVILEGE</span></td>
+                      <td data-i18n="guide.e3m">Root yetkisi eksik</td>
+                      <td data-i18n="guide.e3f">Linux/WSL2'de GUI'yi <code>sudo ./gui.sh</code> ile başlat veya Windows'ta Yerel/WSL2 (wsl -u root) kullan.</td>
+                    </tr>
+                    <tr>
+                      <td class="mono"><span class="pill pill-rose">10 · EXTRACTION</span></td>
+                      <td data-i18n="guide.e10m">Rootfs çıkarılamadı</td>
+                      <td data-i18n="guide.e10f">Firmware şifreli veya desteklenmeyen sıkıştırma biçiminde olabilir; önce binwalk ile kontrol et.</td>
+                    </tr>
+                    <tr>
+                      <td class="mono"><span class="pill pill-rose">12 · DATABASE</span></td>
+                      <td data-i18n="guide.e12m">PostgreSQL erişilemiyor</td>
+                      <td data-i18n="guide.e12f">WSL2/Linux'ta <code>./init.sh</code> çalıştırıp PostgreSQL servisini başlat ve <strong>Ayarlar</strong>'dan <code>PSQL_IP</code> değerini kontrol et.</td>
+                    </tr>
+                    <tr>
+                      <td class="mono"><span class="pill pill-amber">40 / 50 · NET / WEB</span></td>
+                      <td data-i18n="guide.e50m">Ağ çıkarılamadı veya web servisi açılmadı</td>
+                      <td data-i18n="guide.e50f"><strong>Emülasyon Geçmişi</strong>'nden <code>qemu.final.serial.log</code> ve <code>hw_profile.json</code> dosyalarını incele; gerekirse <code>FIRMAE_HWMOCK=1</code> dene veya <strong>Ayarlar</strong>'dan <code>TIMEOUT</code> süresini artır.</td>
+                    </tr>
+                    <tr>
+                      <td class="mono"><span class="pill pill-cyan">75 · BUSY</span></td>
+                      <td data-i18n="guide.e75m">Aynı firmware başka bir işlemde kilitli</td>
+                      <td data-i18n="guide.e75f">Devam eden diğer FirmAE işleminin bitmesini bekle veya konsoldan durdur.</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

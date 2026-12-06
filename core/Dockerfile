@@ -35,12 +35,13 @@ RUN apt-get install -y libpq-dev
 # fdisk (makeImage.sh) is a separate package that the ubuntu:24.04 base image
 # does not contain (measured: makeImage.sh failed with "/sbin/fdisk: command not found")
 RUN apt-get install -y busybox-static bash-static fakeroot git kpartx netcat-openbsd nmap python3-psycopg2 snmp uml-utilities util-linux fdisk vlan
+RUN useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin firmae-extract
 
 # binwalk 2.3.4 from the Ubuntu archive (2.3.4+dfsg1, with python3-zombie-imp
 # for Python 3.12) -- the same binwalk the Ubuntu 24.04 host-mode runs used.
 # The upstream tarball's deps.sh no longer works on 24.04 (python3-crypto is
 # gone, its pip calls hit PEP 668, and the sasquatch it builds fails with GCC 13).
-RUN apt-get install -y binwalk python3-binwalk
+RUN apt-get install -y binwalk python3-binwalk python3-seccomp
 RUN apt-get install -y mtd-utils gzip bzip2 tar arj lhasa p7zip p7zip-full cabextract fusecram cramfsswap squashfs-tools sleuthkit default-jdk cpio lzop lzma srecord zlib1g-dev liblzma-dev liblzo2-dev
 
 # sasquatch (vendor squashfs variants; binwalk uses it for e.g. WNAP320), built
@@ -50,19 +51,8 @@ RUN apt-get install -y mtd-utils gzip bzip2 tar arj lhasa p7zip p7zip-full cabex
 # Pinned and verified: the sasquatch commit (master as of the 24.04 migration)
 # and the squashfs-tools 4.3 tarball its build.sh would otherwise download
 # unchecked (build.sh skips the download when the file is present).
-ARG SASQUATCH_COMMIT=bd864a1b037bf57ca7d64a292a60ba0d6459611f
-ARG SQUASHFS43_SHA256=0d605512437b1eb800b4736791559295ee5f60177e102e4d4ccd0ee241a5f3f6
-RUN apt-get install -y build-essential && \
-    git clone --quiet https://github.com/devttys0/sasquatch /tmp/sasquatch && \
-    cd /tmp/sasquatch && \
-    git -c advice.detachedHead=false checkout --quiet "$SASQUATCH_COMMIT" && \
-    [ "$(git rev-parse HEAD)" = "$SASQUATCH_COMMIT" ] && \
-    wget -q -O squashfs4.3.tar.gz https://downloads.sourceforge.net/project/squashfs/squashfs/squashfs4.3/squashfs4.3.tar.gz && \
-    echo "$SQUASHFS43_SHA256  squashfs4.3.tar.gz" | sha256sum -c - && \
-    sed -i 's/ -Werror//g' patches/patch0.txt && \
-    EXTRA_CFLAGS="-fcommon -Wno-error" ./build.sh && \
-    command -v sasquatch && \
-    cd / && rm -rf /tmp/sasquatch
+COPY core/install-sasquatch.sh /tmp/install-sasquatch.sh
+RUN apt-get install -y build-essential && bash /tmp/install-sasquatch.sh
 
 # jefferson (JFFS2) was installed by deps.sh as well. Exact versions (those of
 # the first verified 24.04 image); their own dependencies are not pinned.
@@ -110,10 +100,8 @@ RUN mkdir -p /usr/local/share/firmae && \
 # google chrome
 # (the signing key lives in a dedicated keyring, referenced by signed-by)
 RUN apt-get install -y gnupg
-RUN wget -qO- https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg
-RUN echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main' | tee /etc/apt/sources.list.d/google-chrome.list
-RUN apt-get update
-RUN apt-get install -y google-chrome-stable
+COPY core/install-chrome.sh /tmp/install-chrome.sh
+RUN bash /tmp/install-chrome.sh
 RUN apt-get install -y ntfs-3g
 # /bin is /usr/bin on 24.04 (merged /usr); do not fail if the link exists
 RUN [ -e /bin/mount.ntfs-3g ] || ln -s /bin/ntfs-3g /bin/mount.ntfs-3g

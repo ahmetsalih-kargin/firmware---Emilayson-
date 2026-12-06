@@ -7,6 +7,7 @@ e.g. 'extractor.py <input> <output>'.
 """
 
 import argparse
+import errno
 import hashlib
 import multiprocessing
 import os
@@ -17,23 +18,27 @@ import sys
 import tarfile
 import tempfile
 import traceback
-import pathlib
 
 import magic
 import binwalk
 
 
 def binwalk_args():
-    """Options of binwalk.scan(). As root, binwalk refuses to run third-party
-    extraction utilities unless --run-as names a user, and its own default
-    ('nobody') cannot write the 0700 temporary directory: FirmAE passes
-    --run-as=root. Not as root (FIRMAE_EXTRACT_USER, SECURITY.md S9) the
-    utilities run as the current user, and --run-as=root would make binwalk
-    refuse to start ("must be run with root privileges")."""
-    args = ["--preserve-symlinks", "-e", "-r"]
     if hasattr(os, "geteuid") and os.geteuid() == 0:
-        args.insert(0, "--run-as=root")
-    return args
+        raise PermissionError("Run the extractor as an unprivileged user.")
+    return ["--preserve-symlinks", "-e", "-r"]
+
+
+def restrict_worker_connections():
+    """Apply to this process and its helpers before opening the firmware."""
+    import platform
+    import seccomp
+    policy = seccomp.SyscallFilter(defaction=seccomp.ALLOW)
+    if platform.machine() == "x86_64":
+        policy.add_arch(seccomp.Arch.X86)  # the bundled unstuff helper is 32-bit
+    for syscall in ("socket", "connect", "io_uring_setup"):
+        policy.add_rule(seccomp.ERRNO(errno.EPERM), syscall)
+    policy.load()
 
 
 def archive_rootfs(base_name, root_dir):
@@ -132,30 +137,16 @@ class Extractor(object):
 
         # Brand of the firmware
         self.brand = brand
+        self.image_id = None
+        self.version_file = None
 
         # Hostname of SQL server
         self.database = server
 
         self.debug = debug
 
-        # Worker pool.
-        self._pool = multiprocessing.Pool() if numproc else None
-
-        # Set containing MD5 checksums of visited items
-        self.visited = dict()
-
-        # List containing tagged items to extract as 2-tuple: (tag [e.g. MD5],
-        # path)
-        self._list = list()
-
-    def __getstate__(self):
-        """
-        Eliminate attributes that should not be pickled.
-        """
-        self_dict = self.__dict__.copy()
-        del self_dict["_pool"]
-        del self_dict["_list"]
-        return self_dict
+        self.parallel = numproc
+        self.visited = {}
 
     @staticmethod
     def io_dd(indir, offset, size, outdir):
@@ -169,7 +160,12 @@ class Extractor(object):
         with open(indir, "rb") as ifp:
             with open(outdir, "wb") as ofp:
                 ifp.seek(offset, 0)
-                ofp.write(ifp.read(size))
+                while size > 0:
+                    block = ifp.read(min(size, 1024 * 1024))
+                    if not block:
+                        raise EOFError("firmware section ended before its declared length")
+                    ofp.write(block)
+                    size -= len(block)
 
     @staticmethod
     def magic(indata, mime=False):
@@ -178,18 +174,17 @@ class Extractor(object):
         libraries.
         """
 
+        if hasattr(magic, "open"):
+            handle = magic.open(magic.MAGIC_MIME_TYPE if mime else magic.MAGIC_NONE)
+            try:
+                handle.load()
+                return handle.file(indata)
+            except magic.MagicException:
+                return None
+            finally:
+                handle.close()
         try:
-            if mime:
-                mymagic = magic.open(magic.MAGIC_MIME_TYPE)
-            else:
-                mymagic = magic.open(magic.MAGIC_NONE)
-            mymagic.load()
-        except AttributeError:
-            mymagic = magic.Magic(mime)
-            mymagic.file = mymagic.from_file
-
-        try:
-            return mymagic.file(indata)
+            return magic.Magic(mime=mime).from_file(indata)
         except magic.MagicException:
             return None
 
@@ -213,7 +208,7 @@ class Extractor(object):
         """
         Attempts to recursively delete a directory.
         """
-        shutil.rmtree(target, ignore_errors=True, onerror=Extractor._io_err)
+        shutil.rmtree(target, onerror=Extractor._io_err)
 
     @staticmethod
     def _io_err(function, path, excinfo):
@@ -228,59 +223,60 @@ class Extractor(object):
         Attempts to find a Linux root directory.
         """
 
-        # Recurse into single directory chains, e.g. jffs2-root/fs_1/.../
+        # A firmware symlink is data for the guest. Never descend through it
+        # on the host, even when it is the only entry in a wrapper directory.
         path = start
-        while (len(os.listdir(path)) == 1 and
-               os.path.isdir(os.path.join(path, os.listdir(path)[0]))):
-            path = os.path.join(path, os.listdir(path)[0])
+        if os.path.islink(path):
+            return (False, start)
+        while True:
+            with os.scandir(path) as entries:
+                children = list(entries)
+            dirs = [entry for entry in children if entry.is_dir(follow_symlinks=False)]
+            if len(children) != 1 or len(dirs) != 1:
+                break
+            path = dirs[0].path
 
-        # count number of unix-like directories
         count = 0
-        for subdir in os.listdir(path):
-            if subdir in Extractor.UNIX_DIRS and \
-                os.path.isdir(os.path.join(path, subdir)) and \
-                    len(os.listdir(os.path.join(path, subdir))) > 0:
-                count += 1
-
-        # check for extracted filesystem, otherwise update queue
+        for entry in dirs:
+            if entry.name in Extractor.UNIX_DIRS:
+                with os.scandir(entry.path) as contents:
+                    count += next(contents, None) is not None
         if count >= Extractor.UNIX_THRESHOLD:
             return (True, path)
 
-        # in some cases, multiple filesystems may be extracted, so recurse to
-        # find best one
         if recurse:
-            for subdir in os.listdir(path):
-                if os.path.isdir(os.path.join(path, subdir)):
-                    res = Extractor.io_find_rootfs(os.path.join(path, subdir),
-                                                   False)
-                    if res[0]:
-                        return res
+            for entry in dirs:
+                res = Extractor.io_find_rootfs(entry.path, False)
+                if res[0]:
+                    return res
 
         return (False, start)
 
     def extract(self):
         """
-        Perform extraction of firmware updates from input to tarballs in output
-        directory using a thread pool.
+        Extract each input once, optionally using worker processes.
         """
-        if os.path.isdir(self._input):
-            for path, _, files in os.walk(self._input):
-                for item in files:
-                    self._list.append(os.path.join(path, item))
-        elif os.path.isfile(self._input):
-            self._list.append(self._input)
+        def inputs():
+            if os.path.isdir(self._input):
+                output = os.path.realpath(self.output_dir) if self.output_dir else None
+                for root, dirs, names in os.walk(self._input):
+                    dirs[:] = [d for d in dirs if os.path.realpath(os.path.join(root, d)) != output]
+                    for name in names:
+                        path = os.path.join(root, name)
+                        if not os.path.islink(path) and os.path.isfile(path):
+                            yield path
+            elif os.path.isfile(self._input):
+                yield self._input
 
-        if self.output_dir and not os.path.isdir(self.output_dir):
-            os.makedirs(self.output_dir)
+        if self.output_dir:
+            os.makedirs(self.output_dir, exist_ok=True)
 
-        if self._pool:
-            # since we have to handle multiple files in one firmware image, it
-            # is better to use chunk_size=1
-            chunk_size = 1
-            list(self._pool.imap_unordered(self._extract_item, self._list,
-                                           chunk_size))
+        if self.parallel:
+            with multiprocessing.Pool() as pool:
+                for _ in pool.imap_unordered(self._extract_item, inputs(), chunksize=1):
+                    pass
         else:
-            for item in self._list:
+            for item in inputs():
                 self._extract_item(item)
 
     def _extract_item(self, path):
@@ -289,7 +285,8 @@ class Extractor(object):
         method.
         """
 
-        ExtractionItem(self, path, 0, None, self.debug).extract()
+        self.visited.clear()
+        ExtractionItem(self, path, 0, self.image_id, self.debug).extract()
 
 class ExtractionItem(object):
     """
@@ -363,6 +360,7 @@ class ExtractionItem(object):
         if not self.database:
             return os.path.basename(self.item) + "_" + self.checksum
 
+        cur = None
         try:
             image_id = None
             cur = self.database.cursor()
@@ -435,6 +433,14 @@ class ExtractionItem(object):
             self.update_database("rootfs_extracted", "True")
 
         return self.get_status()
+
+    def _publish(self, suffix, write):
+        """Publish only completed output. A partial file must not satisfy a retry."""
+        dest = self.output + suffix
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(dest)) as stage:
+            base = os.path.join(stage, "image")
+            write(base)
+            os.replace(base + suffix, dest)
 
     def _output_exists(self, path):
         return os.path.isfile(path) or os.path.basename(path) in self.extractor.done
@@ -561,6 +567,12 @@ class ExtractionItem(object):
 
             for module in binwalk.scan(self.item, *binwalk_args(),
                     "-C", self.temp, signature=True, quiet=True):
+                directory = module.extractor.directory
+                if directory:
+                    path = os.path.abspath(directory)
+                    base = os.path.realpath(self.temp)
+                    if os.path.commonpath([base, path]) != base or os.path.realpath(path) != path:
+                        continue
                 prev_entry = None
                 for entry in module.results:
                     desc = entry.description
@@ -759,10 +771,14 @@ class ExtractionItem(object):
             if self.get_kernel_status(): return True
             else:
                 if "kernel version" in desc:
-                    self.update_database("kernel_version", desc)
+                    if self.extractor.version_file:
+                        with open(self.extractor.version_file, "wb") as f:
+                            f.write(desc[:1024].encode("utf-8", errors="replace"))
+                    else:
+                        self.update_database("kernel_version", desc)
                     if "Linux" in desc:
                         if self.get_kernel_path():
-                            shutil.copy(self.item, self.get_kernel_path())
+                            self._publish(".kernel", lambda base: shutil.copy(self.item, base + ".kernel"))
                         else:
                             self.extractor.do_kernel = False
                         self.printf(">>>> %s" % desc)
@@ -789,7 +805,7 @@ class ExtractionItem(object):
 
                     self.printf(">>>> Found Linux filesystem in %s!" % unix[1])
                     if self.output:
-                        archive_rootfs(self.output, unix[1])
+                        self._publish(".tar.gz", lambda base: archive_rootfs(base, unix[1]))
                     else:
                         self.extractor.do_rootfs = False
                     return True
@@ -836,7 +852,7 @@ class ExtractionItem(object):
 #                            return False
 
                         path = os.path.join(root, filename)
-                        if not pathlib.Path(path).is_file():
+                        if os.path.islink(path) or not os.path.isfile(path):
                             continue
                         new_item = ExtractionItem(self.extractor,
                                                   path,
@@ -876,7 +892,7 @@ def main():
     parser.add_argument("input", action="store", help="Input file or directory")
     parser.add_argument("output", action="store", nargs="?", default="images",
                         help="Output directory for extracted firmware")
-    parser.add_argument("-sql ", dest="sql", action="store", default=None,
+    parser.add_argument("-sql", dest="sql", action="store", default=None,
                         help="Hostname of SQL server")
     parser.add_argument("-nf", dest="rootfs", action="store_false",
                         default=True, help="Disable extraction of root \
@@ -894,18 +910,35 @@ def main():
     parser.add_argument("--done-list", dest="done_list", action="store", default=None,
                         help="File with output names (one per line, e.g. 12.tar.gz) \
                         that are already extracted elsewhere")
+    parser.add_argument("--image-id", help="Use the numeric image ID supplied by the host in offline mode")
+    parser.add_argument("--version-file", help="Write the detected kernel description for the host")
     arg = parser.parse_args()
+    if arg.image_id is not None:
+        if not (arg.image_id.isascii() and arg.image_id.isdigit() and not arg.sql and os.path.isfile(arg.input)):
+            parser.error("--image-id requires a numeric ID, one input file and offline operation")
+    elif arg.version_file:
+        parser.error("--version-file requires --image-id")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        print("Run the extractor as an unprivileged user. The FirmAE pipeline "
+              "uses the firmae-extract account by default.", file=sys.stderr)
+        return 1
 
-    if arg.input == arg.output:
+    if os.path.realpath(arg.input) == os.path.realpath(arg.output):
         print("[-] Maybe something is wrong. Please check input and output")
         parser.print_help()
-        exit()
+        return 2
 
     if arg.debug:
         print("[*] Input : %s" % arg.input)
         print("[*] Output: %s" % arg.output)
 
-    if not (arg.debug or psql_check(arg.sql)):
+    if arg.image_id:
+        try:
+            restrict_worker_connections()
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            print("Cannot isolate extraction worker (requires python3-seccomp): %s" % exc, file=sys.stderr)
+            return 1
+    elif not (arg.debug or psql_check(arg.sql)):
         return 1
 
     if arg.done_list and hasattr(os, "geteuid") and os.geteuid() != 0:
@@ -926,6 +959,8 @@ def main():
     extract = Extractor(arg.input,  arg.output,   arg.rootfs,
                         arg.kernel, arg.parallel, arg.sql,
                         arg.brand,  arg.debug, done)
+    extract.image_id = arg.image_id
+    extract.version_file = arg.version_file
     extract.extract()
     return 0
 

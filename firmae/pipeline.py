@@ -33,6 +33,7 @@ CAPTURE_TIMEOUT = 600       # helper scripts (database lookups, architecture det
 RELEASE_TIMEOUT = 180       # cleanup of one image's resources
 EXTRACT_GRACE = 30          # SIGKILL this long after SIGINT (was: no escalation)
 LOG_TAIL_LINES = 20
+LOG_TAIL_BYTES = 64 * 1024
 
 # Upper bounds of the stages (seconds). Generous on purpose: they only turn a
 # hang into an error. FIRMAE_TIMEOUT_<STAGE> (TAR2DB, IMAGE, NETWORK) overrides
@@ -237,6 +238,7 @@ class Pipeline:
         """extractor.py as the unprivileged FIRMAE_EXTRACT_USER (SECURITY.md S9;
         see firmae/extractuser.py). Same images/<IID>.tar.gz / .kernel and
         database rows as the root extraction; never falls back to root."""
+        from scripts import util
         cfg = self.cfg
         src = os.path.join(cfg.root, infile)
         base = extractuser.base_dir()
@@ -259,7 +261,9 @@ class Pipeline:
             except (extractuser.ExtractUserError, OSError) as e:
                 raise FirmAEError("extract", ExitCode.EXTRACTION, "extractor.py (%s): %s" % (flag, e))
             try:
-                self._extract_in(ws, ident, setpriv, flag, infile, src, brand_args)
+                self._extract_in(ws, ident, setpriv, flag, src, brand_args)
+            except util.psycopg2.Error as e:
+                raise FirmAEError("extract", ExitCode.DATABASE, "image database: %s" % e) from e
             finally:
                 try:
                     self._stop_user_processes(ident, flag, "after")
@@ -279,33 +283,26 @@ class Pipeline:
                               "extractor.py (%s): %d process(es) of %s survive SIGKILL %s the extraction"
                               % (flag, len(left), ident.name, when))
 
-    def _expected_tags(self, src, infile):
-        """Tags root accepts: the image id the database gives for the firmware's
-        md5 (as get_iid does right after), and extractor.py's fallback name."""
-        tags = [os.path.basename(src) + "_" + firmware_digest(src)]
-        rc, iid = self._capture(["./scripts/util.py", "get_iid", infile, self.cfg.PSQL_IP])
-        if rc == 0 and iid.isascii() and iid.isdigit():
-            tags.append(iid)
-        return tags
-
-    def _extract_in(self, ws, ident, setpriv, flag, infile, src, brand_args):
+    def _extract_in(self, ws, ident, setpriv, flag, src, brand_args):
+        from scripts import util
         cfg = self.cfg
         images = os.path.join(cfg.root, "images")
         try:
             fw = ws.stage_firmware(src)
             script = ws.stage_script(os.path.join(cfg.root, "sources", "extractor", "extractor.py"))
-            done = ws.write_done_list(images)
+            brand = brand_args[1] if brand_args else extractuser.path_brand(src, cfg.root)
+            iid = util.register_image(fw, brand, cfg.PSQL_IP)
+            name = extractuser.expected_name(iid, flag)
+            done, present = ws.write_done_list(images, name)
+            version_file = ws.prepare_version_file() if flag == "-nf" else None
         except (extractuser.ExtractUserError, OSError) as e:
             raise FirmAEError("extract", ExitCode.EXTRACTION,
                               "extractor.py (%s): cannot prepare %s: %s" % (flag, ws.path, e))
-        # extractor.py derives the brand from its input path when it gets no
-        # -b; that path is now the copy, so pass what it would have derived
-        if not brand_args:
-            brand_args = ["-b", extractuser.path_brand(src, cfg.root)]
         env = extractuser.child_env(cfg.env(), ws, ident)
         python = shutil.which("python3", path=cfg.env().get("PATH")) or "python3"
-        argv = extractuser.command(setpriv, ident, [python, script] + brand_args +
-                                   ["-sql", cfg.PSQL_IP, "-np", flag, "--done-list", done, fw, ws.out],
+        metadata_args = ["--version-file", version_file] if version_file else []
+        argv = extractuser.command(setpriv, ident, [python, script, "--image-id", iid] + metadata_args +
+                                   ["-np", flag, "--done-list", done, fw, ws.out],
                                    pidns=extractuser.pid_namespace_prefix())
         self.say.debug("extract (%s) as %s: %s" % (flag, ident.name, " ".join(argv)))
         rc, timed_out = run_with_timeout(
@@ -319,18 +316,31 @@ class Pipeline:
                               "extractor.py (%s) failed with exit %d" % (flag, rc))
         # nothing of the user may still write into W/out while root reads it
         self._stop_user_processes(ident, flag, "after")
-        allowed = extractuser.expected_names(self._expected_tags(src, infile), flag)
         try:
-            extractuser.collect(ws.out, images, ident.uid, allowed)
+            if version_file and not present:
+                with open(version_file, "rb") as f:
+                    data = f.read(4097)
+                if len(data) > 4096 or b"\x00" in data:
+                    raise extractuser.ExtractUserError("invalid kernel version")
+                if data:
+                    # Save the description first so a retry after publication
+                    # can repair the completion flag without rescanning the kernel.
+                    util.record_extraction(iid, cfg.PSQL_IP, version=data.decode("utf-8", "replace"))
+            published = extractuser.collect(ws.out, images, ident.uid, [name])
+            if published or present:
+                util.record_extraction(iid, cfg.PSQL_IP, completed=flag)
         except (extractuser.ExtractUserError, OSError) as e:
             raise FirmAEError("extract", ExitCode.EXTRACTION,
                               "extractor.py (%s) output refused: %s" % (flag, e))
 
     def _show_tail(self, logpath):
         try:
-            with open(logpath, errors="replace") as f:
-                for line in f.readlines()[-LOG_TAIL_LINES:]:
-                    self.say.plain(line.rstrip("\n"))
+            with open(logpath, "rb") as f:
+                end = f.seek(0, os.SEEK_END)
+                f.seek(max(0, end - LOG_TAIL_BYTES))
+                tail = f.read(LOG_TAIL_BYTES).decode(errors="replace")
+            for line in tail.splitlines()[-LOG_TAIL_LINES:]:
+                self.say.plain(line)
         except OSError:
             pass
 

@@ -6,6 +6,33 @@ All changes are relative to upstream `master` `653565b`. Step numbers refer to
 
 ## [Unreleased] — refactor/hardening
 
+### 6 Aralık 2026 — Web GUI erişimi, yüklemeler ve Docker yönetimi
+
+- GUI yalnızca `127.0.0.1`, `localhost` ve `::1` üzerinden başlatılabilir. HTTP sunucusu yerel bir `Host` başlığı ister.
+- Her firmware yüklemesi ayrı bir geçici dizine yazılır. İstek tamamlandığında dosya atomik olarak hedefe taşınır. Aynı hedefe iki başarılı yüklemede son taşıma geçerli olur.
+- Multipart yüklemeler en çok 128 KiB'lık okumalarla diske aktarılır. Eksik gövde veya kapanış sınırı mevcut firmware dosyasını korur.
+- Docker yardımcısı yeni konteynerleri `org.firmae.managed=true` ile etiketler. GUI günlük, durdurma, yeniden başlatma ve kaldırma işlemlerinde etiketli konteynerin tam kimliğini kullanır. Eski etiketsiz konteynerler Docker CLI ile yönetilebilir.
+
+### 6 Aralık 2026 — Çıkarıcının veritabanı yetkisi
+
+Yeni Docker imajında DIR-868L ve WNAP320 için çıkarım ve PostgreSQL kaydı doğrulandı. İki arşivde sırasıyla 2.475 ve 1.200 girdi okundu. [Doğrulama sonuçları](TEST_REPORT.md)
+
+Firmware'i işleyen süreçten veritabanı parolası ve bağlantı erişimi kaldırıldı. Ana süreç imajı kaydeder, çalışanın ürettiği dosyayı yayımlar ve sonucu PostgreSQL'e işler. Aynı imaj yeniden işlendiğinde mevcut kimlik kullanılır. Çalışan, işine ait tek çıktı adını görür. Önceden kurulmuş ana makinelerde `python3-seccomp` paketi, Docker kurulumlarında güncel imaj gerekir. [Kurulum ve geçiş](README.md)
+
+### 4 Aralık 2026 — Ekip devir notu
+
+| Bileşen | Değişiklik ve etkisi |
+|---|---|
+| NVRAM | Varsayılanlar okunurken bellek kaybı, açık kalan dosya, küçük çıktı tamponuna yazma ve liste silme hataları giderildi. Biçimli okumanın başarı kodu ve eski MIPS kullanıcı alanıyla uyum düzeltildi. Yerel derleme ARM ve iki MIPS bayt sırası için konuk kütüphanelerini üretir. |
+| Firmware çıkarımı | Libmagic tanıtıcısı ve işçi havuzu kapatılıyor. Kısmi çıktılar tamamlanmış imaj olarak yayımlanmıyor. Toplu çıkarım kendi çıktı dizinini atlıyor ve kök dosya sistemi araması firmware içindeki sembolik bağları izlemiyor. Root işlem hattı çıkarımı varsayılan olarak `firmae-extract` hesabına devrediyor. |
+| İmaj hazırlama ve kaynak kullanımı | İmajı hazırlayan betik dosya işlemlerini FirmAE'nin statik BusyBox'ıyla yapıyor ve boşluk içeren yolları koruyor. Kernel metinleri, büyük arşiv üyeleri ve hata günlükleri sınırlı parçalar halinde okunuyor. |
+| Firmware indirme ve veritabanı | Scrapy entegrasyonu güncellendi. Yinelenen indirme kaldırıldı. Ürün güncellemesi artık doğru ürünün kimliğini kullanıyor. İndirme betiği eşzamanlı işlemler için ayrı geçici dosya kullanıyor. |
+| Bağımlılıklar ve kurulum | Güvenlik kaydı bulunan yedi Python paketi güncellendi. Binwalk dağıtım deposundan, Chrome anahtarı doğrulanan imzalı APT deposundan kuruluyor. Sasquatch kaynakları ana makinede ve Docker'da aynı commit ve arşiv özetiyle doğrulanıyor. Kullanılmayan ChromeDriver 2.38 indirmesi kaldırıldı. Docker başlangıç betiği derleme hatasını çağırana iletiyor. |
+
+**Geçiş.** Yeni kurulum ve yeniden derlenen Docker imajı çıkarım hesabını oluşturur. Mevcut ana makine kurulumları için tek seferlik hesap oluşturma komutu [README'de](README.md) bulunur. NVRAM kütüphanelerini çapraz derleyicilerin kurulu olduğu çalışma kopyasında `make -C sources/libnvram guest` ile derleyin. Ardından güncellenecek konuk disk imajlarını yeniden oluşturun. Ayrıcalıksız çıkarım bazı aygıt düğümlerini ve dosya üstverilerini etkileyebilir.
+
+Ölçümler ve kapsam sınırları [test raporunda](TEST_REPORT.md), güvenlik bulgularının durumu [güvenlik değerlendirmesinde](SECURITY.md) yer alır.
+
 ### Phase 6.4 — libhwmock, opt-in hardware mocking (2026-12-02/03)
 
 Measured 2026-12-03 on WSL2 Ubuntu (DIR-868L armel = "A", WNAP320 mipseb = "B"); tables in `TEST_REPORT.md` "Faz 6.4".

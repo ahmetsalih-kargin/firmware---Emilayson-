@@ -1,7 +1,7 @@
 """Running the firmware extractor as a dedicated unprivileged user (SECURITY.md S9).
 
-Opt-in: FIRMAE_EXTRACT_USER=<name> (default empty: extractor.py runs as root,
-exactly as before). It is not the default because the tarball is not the same:
+The root pipeline runs extraction as firmae-extract by default.
+FIRMAE_EXTRACT_USER can select another dedicated account. Compared to root,
 an unprivileged extraction cannot restore the firmware's owners (every file is
 owned by the extract user; the tarball says uid/gid 0), unsquashfs drops
 setuid/setgid bits when it is not root, and device nodes in the firmware cannot
@@ -12,7 +12,7 @@ directories (DIR-868L), symlink mtimes = extraction time (197, WNAP320); both
 firmwares are all-root, so the owner difference did not show. extractor.py
 clears its umask when not root, which would otherwise mask the image's modes.
 
-When set, for each extractor call the pipeline
+For each dedicated worker the pipeline
 
   1. checks the user (exists, is not uid 0; else ExitCode.EXTRACTION, never a
      silent fallback to root) and that we are root (setpriv needs it);
@@ -21,9 +21,9 @@ When set, for each extractor call the pipeline
      group/other writable, never a symlink):
         W        root:<gid> 0750   (the user can neither rename nor add entries)
         W/in     root:<gid> 0750   copy of the firmware (same basename, same
-                                   content: same md5 / image row) + done.list
-        W/bin    root:<gid> 0750   copy of extractor.py (the project directory
-                                   need not be readable by the user)
+                                   content: same md5 / image row)
+        W/bin    root:<gid> 0750   copy of extractor.py and done.list
+        W/kernel-version           root-owned, group-writable report for -nf
         W/out    user:<gid> 0700   extractor output (<IID>.tar.gz / .kernel)
         W/tmp    user:<gid> 0700   TMPDIR (binwalk's working directories)
         W/home   user:<gid> 0700   HOME (binwalk's ~/.config)
@@ -32,29 +32,22 @@ When set, for each extractor call the pipeline
      LOCK_WAIT) and kill_user() SIGKILLs whatever of the user still runs;
   3. runs `[unshare --pid --fork --kill-child --] setpriv --reuid --regid
      --init-groups --no-new-privs -- python3 W/bin/extractor.py ...` with an
-     explicit environment (child_env: PATH, LANG/LC_*, PG*, FIRMAE_DB_*, HOME,
-     TMPDIR, USER, LOGNAME). In its own PID namespace (when unshare supports
+     explicit environment (PATH, locale, HOME, TMPDIR, USER, LOGNAME). The
+     parent reserves the image ID in PostgreSQL before launch. The worker
+     loads a seccomp filter before parsing firmware. In its own PID namespace (when unshare supports
      it, probed once) everything the extractor started dies with it, also
-     processes that called setsid(). setpriv's --reset-env is not used: it
-     would drop FIRMAE_DB_PASSWORD, and putting the password on an `env`
-     command line would show it in ps;
+     processes that called setsid();
   4. kill_user() again (nothing may write into W/out while root reads it), then
-     collect(): only the names root expects (expected_names: <IID>.tar.gz for
-     -nk, <IID>.kernel for -nf, IID = what the database gives for the
-     firmware's md5, or extractor.py's "<basename>_<md5>" fallback); each must
+     collect(): only the name root expects (<IID>.tar.gz for -nk, <IID>.kernel
+     for -nf, using the ID registered for the staged firmware); it must
      be a regular file owned by the user with one link (no hard link to a file
      of someone else); the kernel is copied, the tarball re-packed by
      normalise_tarball() into images/ (temporary file + link(): an existing
      images/<name> is never replaced; mode 0644, root-owned);
   5. kills the user's processes and removes W (also on failure, timeout, Ctrl-C).
 
-What the extract user can still do: everything a compromised extractor can do
-as that user -- it has the database credentials it needs for its own writes
-(the `firmadyne` role, SECURITY.md S4; it could e.g. change which image row a
-md5 maps to, which only makes root accept another *not yet published* image
-id), and it can fill W/out and W/tmp. It can no longer write as root anywhere,
-replace a published image, outlive its run, or reach another run's workspace.
-The user must be dedicated to FirmAE: all its processes are killed.
+The worker controls the content it extracts and can fill its temporary storage.
+Use a dedicated account because cleanup stops processes owned by that UID.
 """
 
 import collections
@@ -62,7 +55,6 @@ import fcntl
 import gzip
 import os
 import pwd
-import re
 import secrets
 import shutil
 import signal
@@ -80,16 +72,7 @@ DEFAULT_BASE = "/var/tmp/firmae-extract"
 # setpriv is searched only here, never in root's PATH
 SAFE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-# libpq reads PGPORT/PGHOST/...: without them the extractor would reach another
-# server than root's tools do (e.g. the test setup with PGPORT=5433). PGPASSFILE
-# and PGSERVICEFILE are not passed (paths to root's files).
-PASS_ENV = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "PGCONNECT_TIMEOUT", "PGPORT", "PGHOST",
-            "PGHOSTADDR", "PGSSLMODE", "PGPASSWORD", "PGDATABASE", "PGUSER")
-PASS_PREFIXES = ("FIRMAE_DB_",)
-
-# Names the extractor writes (ExtractionItem.get_rootfs_path/get_kernel_path):
-# the database id, or "<basename>_<md5>" without a database.
-OUTPUT_NAME = re.compile(r"\A[0-9A-Za-z][0-9A-Za-z._+-]{0,250}\.(?:tar\.gz|kernel)\Z")
+PASS_ENV = ("PATH", "LANG", "LC_ALL", "LC_CTYPE")
 MAX_OUT_ENTRIES = 64                 # entries of W/out looked at
 MAX_KERNEL_BYTES = 1 << 30           # the extractor copies the whole kernel item
 MAX_TARBALL_BYTES = hwprofile.MAX_STREAM_BYTES    # compressed size of the rootfs tarball
@@ -116,7 +99,8 @@ class TarballError(ExtractUserError):
 # ------------------------------------------------------------- configuration
 
 def requested_user(environ=None):
-    return (os.environ if environ is None else environ).get(ENV_USER, "").strip()
+    name = (os.environ if environ is None else environ).get(ENV_USER, "").strip()
+    return name or ("firmae-extract" if os.geteuid() == 0 else "")
 
 
 def base_dir(environ=None):
@@ -128,12 +112,12 @@ def lookup(name):
     try:
         pw = pwd.getpwnam(name)
     except (KeyError, TypeError, ValueError):
-        raise ExtractUserError("%s=%s: no such user (create it, e.g. FIRMAE_CREATE_USERS=1 "
-                               "./install.sh, or unset %s); not extracting as root instead"
-                               % (ENV_USER, name, ENV_USER))
+        raise ExtractUserError("%s=%s: no such user (create a dedicated system account "
+                               "or run install.sh); not extracting as root instead"
+                               % (ENV_USER, name))
     if pw.pw_uid == 0:
-        raise ExtractUserError("%s=%s is uid 0 (root); use an unprivileged user or unset %s"
-                               % (ENV_USER, name, ENV_USER))
+        raise ExtractUserError("%s=%s is uid 0 (root); use a dedicated unprivileged account"
+                               % (ENV_USER, name))
     return Ident(name, pw.pw_uid, pw.pw_gid)
 
 
@@ -259,7 +243,6 @@ def kill_user(uid, wait=None, proc="/proc", kill=os.kill, sleep=time.sleep, cloc
 def child_env(base_env, ws, ident):
     """Only what the extractor needs; nothing else of root's environment."""
     env = {k: base_env[k] for k in PASS_ENV if k in base_env}
-    env.update((k, v) for k, v in base_env.items() if k.startswith(PASS_PREFIXES))
     env.setdefault("PATH", DEFAULT_PATH)
     env.update(HOME=ws.home, TMPDIR=ws.tmp, USER=ident.name, LOGNAME=ident.name)
     return env
@@ -336,8 +319,8 @@ class Workspace:
         os.close(rfd)
         return ws
 
-    def _root_file(self, dirpath, name, writer):
-        """A new root:<gid> 0640 file dirpath/name (never through a symlink)."""
+    def _root_file(self, dirpath, name, writer=None, *, mode=0o640):
+        """Create a root-owned file in the workspace with the worker's group."""
         dfd = os.open(dirpath, _DIR_FLAGS)
         try:
             fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -346,8 +329,9 @@ class Workspace:
             os.close(dfd)
         with os.fdopen(fd, "wb") as f:
             os.fchown(f.fileno(), os.geteuid(), self.ident.gid)
-            os.fchmod(f.fileno(), 0o640)
-            writer(f)
+            os.fchmod(f.fileno(), mode)
+            if writer is not None:
+                writer(f)
         return os.path.join(dirpath, name)
 
     def stage_firmware(self, src):
@@ -366,17 +350,23 @@ class Workspace:
             return self._root_file(self.bin, os.path.basename(src),
                                    lambda dst: shutil.copyfileobj(f, dst, COPY_CHUNK))
 
-    def write_done_list(self, images_dir):
-        """Output names that already exist in images/: the extractor skips them
-        (as it did when it wrote to images/ directly) and still marks them as
-        extracted in the database."""
+    def write_done_list(self, images_dir, name):
+        """Give the worker the publication state of its own output only."""
         try:
-            names = sorted(n for n in os.listdir(images_dir)
-                           if OUTPUT_NAME.match(n) and os.path.isfile(os.path.join(images_dir, n)))
+            mode = os.lstat(os.path.join(images_dir, name)).st_mode
         except FileNotFoundError:
-            names = []
-        data = "".join(n + "\n" for n in names).encode()
-        return self._root_file(self.indir, "done.list", lambda dst: dst.write(data))
+            present = False
+        else:
+            if not stat.S_ISREG(mode):
+                raise ExtractUserError("published output %s is not a regular file" % name)
+            present = True
+        data = (name + "\n").encode() if present else b""
+        path = self._root_file(self.bin, "done.list", lambda dst: dst.write(data))
+        return path, present
+
+    def prepare_version_file(self):
+        # The worker may write this file, but cannot rename or replace it.
+        return self._root_file(self.path, "kernel-version", mode=0o620)
 
     def cleanup(self):
         """Remove the workspace (root ignores the modes the extractor left;
@@ -388,19 +378,15 @@ class Workspace:
 
 # ------------------------------------------------------------------ collect
 
-def expected_names(tags, flag):
-    """The only output names root accepts from this extractor call: <tag>.tar.gz
-    for -nk (rootfs only), <tag>.kernel for -nf (kernel only), for the tags root
-    computed itself (the image id of the firmware's md5, the "<basename>_<md5>"
-    fallback of extractor.py's generate_tag). A name of another firmware written
-    by a compromised extractor is never published."""
-    suffix = {"-nk": ".tar.gz", "-nf": ".kernel"}[flag]
-    return sorted({t + suffix for t in tags if t and OUTPUT_NAME.match(t + suffix)})
+def expected_name(iid, flag):
+    if not (iid.isascii() and iid.isdigit()):
+        raise ExtractUserError("invalid database image ID")
+    return iid + {"-nk": ".tar.gz", "-nf": ".kernel"}[flag]
 
 
 def collect(out_dir, images_dir, uid, allowed, deadline=None):
     """Move the extractor's output from W/out to images/: only the names in
-    `allowed` (expected_names); an existing images/<name> is never replaced (the
+    `allowed`; an existing images/<name> is never replaced (the
     extractor skips outputs that exist: done.list). Returns the published names."""
     try:
         ofd = os.open(out_dir, _DIR_FLAGS)

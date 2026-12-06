@@ -1,5 +1,23 @@
 # FirmAE Güvenlik Değerlendirmesi
 
+## 6 Aralık 2026 — S9 veritabanı yetkisi
+
+Ana süreç, çıkarıma hazırladığı dosyanın özetiyle imajı PostgreSQL'de kaydeder. Ayrıcalıksız çalışana imaj kimliği iletilir. Çalışana aktarılan ortamdan PostgreSQL bağlantı bilgileri ve parolalar çıkarıldı. Firmware okunmadan önce yüklenen seccomp filtresi, çalışan ve alt süreçlerindeki TCP ve Unix soketi bağlantılarını engeller. Filtre yüklenemezse çıkarım durur.
+
+Ana süreç yalnızca kayıtlı imaj kimliğine ve istenen aşamaya ait çıktıyı kabul eder. Kernel açıklaması en çok 4.096 baytlık bir alandan okunur ve parametreli sorguyla kaydedilir. Tamamlanma bayrağı, çıktı yayımlandıktan veya daha önce yayımlanmış dosya doğrulandıktan sonra yazılır. Bu koruma varsayılan işlem hattındaki çalışana uygulanır. Elle çağrılan bağımsız çıkarıcının açıkça istenen `-sql` modu sürer. Geçici çalışma alanının disk kullanımına ilişkin risk açıktır.
+
+## 4 Aralık 2026 güncellemesi
+
+NVRAM anahtarlarında dosya yolu ve sembolik bağ denetimleri eklendi. `nvram_getall` artık çağıranın tampon sınırını koruyor. Ana makinede imajı hazırlayan `fixImage.sh`, dosya ve aygıt işlemlerinde FirmAE'nin yerleştirdiği statik BusyBox'ı çağırıyor. Çıkarıcı, kök dosya sistemini ararken firmware bağlantıları üzerinden çıkarım dizininin dışına geçmiyor.
+
+S16'nın 18 Kasım kaydında yer alan yedi Python paketi güncellendi. Python 3.12 için çözülen 70 doğrudan ve dolaylı pakette `pip-audit` bu tarihte bilinen açık bildirmedi. Bu ölçüm Python bağımlılıklarıyla sınırlıdır.
+
+**S9 — çıkarım yetkileri.** Varsayılan root işlem hattı çıkarım için `firmae-extract` hesabına geçer. Eksik hesap veya UID 0 işlemi durdurur. Çıkarıcı doğrudan root olarak da çalışmayı reddeder. Ayrıcalıksız çıkarımda özel aygıt düğümleri ve bazı dosya üstverileri kaybolabilir. Çıkarıcının veritabanına yazma yetkisi ve geçici alanı doldurabilmesi bu değişiklikten sonra da geçerlidir.
+
+**S15 — kurulum indirmeleri.** Ana makine Binwalk'ı dağıtımın imzalı APT deposundan alır. Ana makine ve Docker, Sasquatch için aynı Git commit'ini ve SquashFS kaynak arşivinin SHA-256 özetini denetler. Chrome kurulumu Google'ın etkin birincil anahtarını parmak iziyle seçer ve imzalı APT deposunu bu anahtara bağlar. Kullanılmayan ChromeDriver 2.38 arşivinin indirilmesi kaldırıldı. Daha önce yapılmış kurulumlarda hangi dosyaların kullanıldığı geriye dönük olarak doğrulanamaz. [Google'ın yayımladığı anahtar](https://www.google.com/linuxrepositories/)
+
+Aşağıdaki Kasım tarihli tablolar önceki ölçümleri içerir. Güncel sonuçlar [test raporunda](TEST_REPORT.md) yer alıyor.
+
 > **Durum:** Bulgular 2026-11-04'te `master` (`653565b`) üzerinde statik analizle bulundu.
 > Hiçbir yazılım için mutlak güvenlik garantisi verilemez; bu belge tespit edilen riskleri,
 > uygulanan/önerilen önlemleri ve kalan riskleri listeler.

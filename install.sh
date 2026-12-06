@@ -96,49 +96,36 @@ pip_user install psycopg2 psycopg2-binary
 sudo apt install -y busybox-static bash-static fakeroot dmsetup kpartx netcat-openbsd nmap python3-psycopg2 snmp uml-utilities util-linux vlan iptables
 
 # BEGIN unprivileged-users
-# Optional (SECURITY.md S9, S11): dedicated system users for the firmware
-# extractor and for the headless Chrome of the analyses. Not created by default;
-# opt in with   FIRMAE_CREATE_USERS=1 ./install.sh
-# and use them with
-#   export FIRMAE_EXTRACT_USER=firmae-extract FIRMAE_BROWSER_USER=firmae-browser
-# (setpriv comes with util-linux, installed above). Both users need read access
-# to the Python modules they import (binwalk, magic, psycopg2 / selenium) and
-# firmae-browser to the analyses/ directory.
+# Extraction is always unprivileged. The separate browser account is optional.
+firmae_users=(firmae-extract)
 if [ "${FIRMAE_CREATE_USERS:-0}" = 1 ]; then
-    for firmae_user in firmae-extract firmae-browser; do
-        if ! getent passwd "$firmae_user" >/dev/null; then
-            sudo useradd --system --user-group --no-create-home --home-dir /nonexistent \
-                --shell /usr/sbin/nologin "$firmae_user"
-        fi
-    done
+    firmae_users+=(firmae-browser)
 fi
+for firmae_user in "${firmae_users[@]}"; do
+    if ! getent passwd "$firmae_user" >/dev/null; then
+        sudo useradd --system --user-group --no-create-home --home-dir /nonexistent \
+            --shell /usr/sbin/nologin "$firmae_user" || exit 1
+    fi
+done
 # END unprivileged-users
 
-# for binwalk (clean up the download afterwards only if this run created it)
-BINWALK_CLEANUP=0
-if [ ! -e v2.3.4.tar.gz ] && [ ! -e binwalk-2.3.4 ]; then
-    BINWALK_CLEANUP=1
-fi
-wget https://github.com/ReFirmLabs/binwalk/archive/refs/tags/v2.3.4.tar.gz && \
-  tar -xf v2.3.4.tar.gz && \
-  ( cd binwalk-2.3.4 && \
-    sed -i 's/^install_ubireader//g' deps.sh && \
-    sed -i 's/^REQUIRED_UTILS="wget tar python"/REQUIRED_UTILS="wget tar python3"/g' deps.sh && \
-    echo y | ./deps.sh && \
-    sudo python3 setup.py install ) && \
-  if [ "${BINWALK_CLEANUP}" = 1 ]; then sudo rm -rf -- v2.3.4.tar.gz binwalk-2.3.4; fi
-sudo apt install -y mtd-utils gzip bzip2 tar arj lhasa p7zip p7zip-full cabextract fusecram cramfsswap squashfs-tools sleuthkit default-jdk cpio lzop lzma srecord zlib1g-dev liblzma-dev liblzo2-dev unzip
+# Use the distribution's signed binwalk packages and the same verified
+# vendor SquashFS extractor as the container.
+sudo apt install -y binwalk python3-binwalk python3-seccomp || exit 1
+sudo apt install -y mtd-utils gzip bzip2 tar arj lhasa p7zip p7zip-full cabextract fusecram cramfsswap squashfs-tools sleuthkit default-jdk cpio lzop lzma srecord zlib1g-dev liblzma-dev liblzo2-dev python3-dev unzip || exit 1
+sudo bash core/install-sasquatch.sh || exit 1
 
 sudo cp core/unstuff /usr/local/bin/
 
-pip_user install python-lzo cstruct ubi_reader
-sudo apt install -y python3-magic openjdk-8-jdk unrar
+# The dedicated extraction account must find these helpers outside the
+# installer's personal Python package and executable directories.
+pip_root install python-lzo==1.15 cstruct==6.2 ubi_reader==0.8.16 jefferson==0.4.8 || exit 1
+sudo apt install -y python3-magic unrar || exit 1
 
 # for analyzer, initializer
 sudo apt install -y python3-bs4
-wget https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-sudo dpkg -i google-chrome-stable_current_amd64.deb; sudo apt -fy install
-rm google-chrome-stable_current_amd64.deb
+sudo apt install -y gnupg ca-certificates || exit 1
+sudo bash core/install-chrome.sh || exit 1
 pip_user install -r ./analyses/routersploit/requirements.txt
 ( cd ./analyses/routersploit && patch -p1 < ../routersploit_patch )
 
@@ -149,11 +136,10 @@ pip_user install -r ./requirements.txt
 # for qemu
 sudo apt install -y qemu-system-arm qemu-system-mips qemu-system-x86 qemu-utils
 
-if ! test -e "./analyses/chromedriver"; then
-    wget https://chromedriver.storage.googleapis.com/2.38/chromedriver_linux64.zip
-    unzip chromedriver_linux64.zip -d ./analyses/
-    rm -rf chromedriver_linux64.zip
-fi
+# Build the guest NVRAM fixes from this checkout. download.sh keeps upstream
+# release files separate; get_binary prefers these locally built libraries.
+sudo apt install -y make gcc-arm-linux-gnueabi gcc-mips-linux-gnu gcc-mipsel-linux-gnu || exit 1
+make -C sources/libnvram guest || exit 1
 
 # BEGIN libhwmock
 # Optional: build the hardware-mock preload library (sources/libhwmock/README.md)

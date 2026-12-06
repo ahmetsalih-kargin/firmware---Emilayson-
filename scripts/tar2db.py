@@ -22,21 +22,23 @@ def _md5_stream(fobj):
 def getFileHashes(infile):
     files = list()
     links = list()
-    with tarfile.open(infile) as t:
-        for f in t.getmembers():
+    with tarfile.open(infile, "r|*") as t:
+        for f in t:
+            path = "/" + f.name.removeprefix("./").lstrip("/")
             if f.isfile():
-                # we use f.name[1:] to get rid of the . at the beginning of the path
+                with t.extractfile(f) as data:
+                    digest = _md5_stream(data)
                 files.append(
                     (
-                        f.name[1:],
-                        _md5_stream(t.extractfile(f)),
+                        path,
+                        digest,
                         f.uid,
                         f.gid,
                         f.mode,
                     )
                 )
             elif f.issym():
-                links.append((f.name[1:], f.linkpath))
+                links.append((path, f.linkpath))
     return (files, links)
 
 

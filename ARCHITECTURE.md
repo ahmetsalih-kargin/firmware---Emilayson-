@@ -32,7 +32,7 @@
 
 ```
 run.sh ──source──> firmae.config  (ayarlar + 29 Bash fonksiyonu)
-  ├─ sources/extractor/extractor.py   rootfs/kernel çıkarımı (binwalk, root)
+  ├─ sources/extractor/extractor.py   rootfs/kernel çıkarımı (binwalk, ayrıcalıksız kullanıcı)
   ├─ scripts/util.py, getArch.py, inferKernel.py, tar2db.py
   ├─ scripts/makeImage.sh             ince sarmalayıcı → firmae/image.py (raw disk + losetup + mount + chroot yamaları; aynı dış araçlar)
   ├─ scripts/makeNetwork.py           ön emülasyon → log parse → scratch/IID/emulation.conf + sabit run.sh YAZAR
@@ -637,14 +637,14 @@ ve `scratch/IID/tmp` karşılaştırılır; fark sıfır olmalıdır.
 
 `b 259:*` cihaz kuralı denetimde NVMe disklerini (259:0) konteynere açtığı için **kaldırıldı**. `--partscan` bölüm düğümleri (`/dev/loopNpM`, major 259) gerektirdiğinden daraltılmış modda kullanılmaz: imaj, `sfdisk` dökümü **katı doğrulandıktan** sonra her bölüm için `losetup --offset --sizelimit` ile bağlanır (yalnızca `b 7:*`). Bu, host'un tüm loop aygıtlarını konteynere açık bırakır (kalan risk). Ayrıcalıklı modda eski `--partscan` yolu geçerlidir.
 
-### 12.3 Çıkarım kullanıcısı akışı (opt-in: `FIRMAE_EXTRACT_USER`)
+### 12.3 Çıkarım kullanıcısı akışı
 
 1. Pipeline (root) çalışma alanını root tarafında oluşturur (`FIRMAE_EXTRACT_TMP`), genel `flock` alır ve çıkarım kullanıcısının süreçlerini uid-kill ile temizler.
 2. Çıkarıcı `setpriv --no-new-privs` ve `unshare --pid --fork --kill-child` içinde ayrıcalıksız kullanıcı olarak çalışır.
 3. Çıktı adlarını root belirler; yayın `os.link` ile yapılır (varolanın üzerine yazılmaz); tar, root sahipliğine normalleştirilir.
 4. Sonrasında tekrar uid-kill ve çalışma alanı temizliği.
 
-Varsayılan kapalıdır: ayrıcalıksız çıkarım aygıt düğümlerini, setgid bitlerini ve symlink mtime'larını kaybeder (rakamlar: SECURITY.md S9). `FIRMAE_CREATE_USERS=1` ile `install.sh` kullanıcıları oluşturur. Kalan risk: DB kimlik bilgisi taşıyan ele geçirilmiş çıkarıcı root'un henüz yayımlanmamış bir id altında yayımlamasını sağlayabilir.
+Ana makine kurulumu ve Docker imajı varsayılan `firmae-extract` hesabını oluşturur. Root işlem hattı bu hesabı kullanır. `FIRMAE_EXTRACT_USER` ile çıkarıma ayrılmış başka bir hesap seçilebilir. Ayrıcalıksız çıkarım aygıt düğümlerini, setgid bitlerini ve sembolik bağ zamanlarını etkileyebilir (ölçümler SECURITY.md S9'da). Ana süreç imaj kimliğini veritabanından alır. Çıkarıcı bu kimlikle çevrimdışı çalışır. Seccomp filtresi alt süreçlerin de bağlantı açmasını engeller. Ana süreç yayımlanan dosyanın durumunu ve kernel açıklamasını PostgreSQL'e yazar.
 
 ### 12.4 Tarayıcı kullanıcısı akışı (opt-in: `FIRMAE_BROWSER_USER`)
 

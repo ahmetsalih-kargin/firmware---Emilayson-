@@ -5,66 +5,49 @@ from scrapy.pipelines.files import FilesPipeline
 import os
 import hashlib
 import logging
-import urlparse
-import urllib
+from urllib import parse as urlparse
+import re
 
 logger = logging.getLogger(__name__)
 
 class FirmwarePipeline(FilesPipeline):
-    def __init__(self, store_uri, download_func=None, settings=None):
-        if not store_uri:
-            raise NotConfigured
-
-        if isinstance(settings, dict) or settings is None:
-            settings = Settings(settings)
-
-        self.store = self._get_store(store_uri)
-
-        if settings and "SQL_SERVER" in settings:
+    def __init__(self, store_uri, *, crawler):
+        super().__init__(store_uri, crawler=crawler)
+        self.database = None
+        if crawler.settings.get("SQL_SERVER"):
             import psycopg2
-            self.database = psycopg2.connect(database="firmware", user="firmadyne",
-                                             password=os.environ.get("FIRMAE_DB_PASSWORD", "firmadyne"), host=settings["SQL_SERVER"],
-                                             port=5432)
-        else:
-            self.database = None
+            self.database = psycopg2.connect(
+                database="firmware", user="firmadyne", host=crawler.settings["SQL_SERVER"],
+                password=os.environ.get("FIRMAE_DB_PASSWORD", "firmadyne"),
+                port=os.environ.get("FIRMAE_DB_PORT") or None)
 
-        super(FilesPipeline, self).__init__(download_func=download_func)
-
-    @classmethod
-    def from_settings(cls, settings):
-        store_uri = settings['FILES_STORE']
-        cls.expires = settings.getint('FILES_EXPIRES')
-        cls.files_urls_field = settings.get('FILES_URLS_FIELD')
-        cls.files_result_field = settings.get('FILES_RESULT_FIELD')
-
-        return cls(store_uri, settings=settings)
+    def close_spider(self):
+        if self.database is not None:
+            self.database.close()
 
     # overrides function from FilesPipeline
-    def file_path(self, request, response=None, info=None):
+    def file_path(self, request, response=None, info=None, *, item=None):
         extension = os.path.splitext(os.path.basename(
             urlparse.urlsplit(request.url).path))[1]
         return "%s/%s%s" % (request.meta["vendor"],
-                            hashlib.sha1(request.url).hexdigest(), extension)
+                            hashlib.sha1(request.url.encode("utf-8")).hexdigest(), extension)
 
     # overrides function from FilesPipeline
     def get_media_requests(self, item, info):
         # check for mandatory fields
         for x in ["vendor", "url"]:
-            if x not in item:
-                raise DropItem(
-                    "Missing required field '%s' for item: " % (x, item))
+            if not item.get(x):
+                raise DropItem("Missing required field %r" % x)
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", item["vendor"]):
+            raise DropItem("Invalid vendor directory")
 
-        # resolve dynamic redirects in urls
-        for x in ["mib", "sdk", "url"]:
+        for x in ("mib", "sdk", "url"):
             if x in item:
                 split = urlparse.urlsplit(item[x])
-                # remove username/password if only one provided
-                if split.username or split.password and not (split.username and split.password):
-                    item[x] = urlparse.urlunsplit(
-                        (split[0], split[1][split[1].find("@") + 1:], split[2], split[3], split[4]))
-
-                if split.scheme == "http":
-                    item[x] = urllib.urlopen(item[x]).geturl()
+                if split.scheme.lower() not in ("http", "https", "ftp") or not split.hostname:
+                    raise DropItem("Unsupported download URL")
+                if (split.username or split.password) and not (split.username and split.password):
+                    item[x] = split._replace(netloc=split.netloc.rsplit("@", 1)[-1]).geturl()
 
         # check for filtered url types in path
         url = urlparse.urlparse(item["url"])
@@ -87,18 +70,17 @@ class FirmwarePipeline(FilesPipeline):
             item[self.files_result_field] = [x for ok, x in results if ok]
 
         if self.database:
+            cur = None
             try:
                 cur = self.database.cursor()
                 # create mapping between input URL fields and results for each
                 # URL
-                status = {}
+                status = {key: {"checksum": None, "path": None} for key in ("mib", "sdk", "url")}
                 for ok, x in results:
                     for y in ["mib", "url", "sdk"]:
                         # verify URL's are the same after unquoting
-                        if ok and y in item and urllib.unquote(item[y]) == urllib.unquote(x["url"]):
+                        if ok and y in item and urlparse.unquote(item[y]) == urlparse.unquote(x["url"]):
                             status[y] = x
-                        elif y not in status:
-                            status[y] = {"checksum": None, "path": None}
 
                 if not status["url"]["path"]:
                     logger.warning("Empty filename for image: %s!" % item)
@@ -118,6 +100,7 @@ class FirmwarePipeline(FilesPipeline):
                         brand_id = cur.fetchone()
                         logger.info("Inserted database entry for brand: %d!" % brand_id)
 
+                    brand_id = brand_id[0]
                     cur.execute("INSERT INTO image (filename, description, brand_id, hash) VALUES (%s, %s, %s, %s) RETURNING id",
                                 (status["url"]["path"], item.get("description", None), brand_id, status["url"]["checksum"]))
                     image_id = cur.fetchone()
@@ -135,6 +118,7 @@ class FirmwarePipeline(FilesPipeline):
                         logger.info("Removing duplicate file: %s!" %
                                     status["url"]["path"])
 
+                image_id = image_id[0]
                 # attempt to find a matching product_id
                 cur.execute("SELECT id FROM product WHERE iid=%s AND product IS NOT DISTINCT FROM %s AND version IS NOT DISTINCT FROM %s AND build IS NOT DISTINCT FROM %s",
                             (image_id, item.get("product", None), item.get("version", None), item.get("build", None)))
@@ -148,16 +132,16 @@ class FirmwarePipeline(FilesPipeline):
                         "Inserted database entry for product: %d!" % product_id)
                 else:
                     cur.execute("UPDATE product SET (iid, url, mib_filename, mib_url, mib_hash, sdk_filename, sdk_url, sdk_hash, product, version, build, date) = (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) WHERE id=%s",
-                                (image_id, item["url"], status["mib"]["path"], item.get("mib", None), status["mib"]["checksum"], status["sdk"]["path"], item.get("sdk", None), status["sdk"]["checksum"], item.get("product", None), item.get("version", None), item.get("build", None), item.get("date", None), image_id))
+                                (image_id, item["url"], status["mib"]["path"], item.get("mib", None), status["mib"]["checksum"], status["sdk"]["path"], item.get("sdk", None), status["sdk"]["checksum"], item.get("product", None), item.get("version", None), item.get("build", None), item.get("date", None), product_id[0]))
                     logger.info("Updated database entry for product: %d!" % product_id)
 
                 self.database.commit()
-            except BaseException as e:
+            except Exception as e:
                 self.database.rollback()
                 logger.warning("Database connection exception: %s!" % e)
                 raise
             finally:
-                if self.database and cur:
+                if cur is not None:
                     cur.close()
 
         return item

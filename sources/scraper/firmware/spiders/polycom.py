@@ -4,7 +4,7 @@ from scrapy.http import Request
 from firmware.items import FirmwareImage
 from firmware.loader import FirmwareLoader
 
-import urlparse
+from urllib import parse as urlparse
 
 
 class PolycomSpider(Spider):
@@ -29,7 +29,7 @@ class PolycomSpider(Spider):
                     item = FirmwareLoader(
                         item=FirmwareImage(), response=response, date_fmt=["%B %d, %Y"])
                     item.add_value("version", response.meta["version"])
-                    item.add_value("url", href.encode("utf-8"))
+                    item.add_value("url", href)
                     item.add_value("date", response.meta["date"])
                     item.add_value("description", response.meta["description"])
                     item.add_value("product", response.meta["product"])
@@ -65,7 +65,7 @@ class PolycomSpider(Spider):
                         item=FirmwareImage(), response=response, date_fmt=["%B %d, %Y"])
                     item.add_value(
                         "version", FirmwareLoader.find_version_period([text]))
-                    item.add_value("url", href.encode("utf-8"))
+                    item.add_value("url", href)
                     item.add_value("date", item.find_date(date))
                     item.add_value("description", text)
                     # item.add_value("product", response.meta["product"])

@@ -8,6 +8,7 @@ import os
 import signal
 import json
 import scripts.util as util
+from firmae import MANAGED_CONTAINER_LABEL
 import multiprocessing as mp
 import logging, coloredlogs
 coloredlogs.install(level=logging.DEBUG)
@@ -197,7 +198,8 @@ class docker_helper:
             flags = (mounts + list(self.NARROW_FLAGS)
                      + apparmor_flags(self.daemon_apparmor, privileged,
                                       os.environ.get("FIRMAE_DOCKER_APPARMOR")))
-        return (["docker", "run", "-dit", "--rm"] + env_args + flags
+        return (["docker", "run", "-dit", "--rm"] + env_args
+                + ["--label", MANAGED_CONTAINER_LABEL] + flags
                 + ["--name", docker_name, "fcore"])
 
     # How long to wait for the extractor to register the image in the database

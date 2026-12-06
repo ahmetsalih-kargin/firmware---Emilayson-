@@ -685,11 +685,20 @@ def test_no_shell_is_used(repo_root):
     assert "shell=True" not in src and "os.system" not in src and "os.popen" not in src
 
 
-def test_binaries_come_from_firmae_config(repo_root):
-    got = image.binaries(str(repo_root), "mipsel")
+def test_binaries_come_from_firmae_config(repo_root, tmp_path):
+    (tmp_path / "firmae.config").write_bytes((repo_root / "firmae.config").read_bytes())
+    got = image.binaries(str(tmp_path), "mipsel")
     names = [n for n, _ in got]
     assert names == ["busybox", "console", "gdb", "gdbserver", "strace", "libnvram.so", "libnvram_ioctl.so"]
-    assert all(p == "%s/binaries//%s.mipsel" % (repo_root, n) for n, p in got)
+    assert all(p == "%s/binaries//%s.mipsel" % (tmp_path, n) for n, p in got)
+    local = tmp_path / "binaries/local"
+    local.mkdir(parents=True)
+    for name in names:
+        (local / (name + ".mipsel")).touch()
+    selected = dict(image.binaries(str(tmp_path), "mipsel"))
+    assert selected["busybox"] == dict(got)["busybox"]
+    for name in ("libnvram.so", "libnvram_ioctl.so"):
+        assert os.path.samefile(selected[name], local / (name + ".mipsel"))
     with pytest.raises(image.ImageError, match="Invalid architecture"):
         image.binaries(str(repo_root), "x86")
 

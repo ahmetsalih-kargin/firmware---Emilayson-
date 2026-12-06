@@ -11,16 +11,16 @@ python_magic==0.4.24
 # docker-helper.py
 coloredlogs==6.0
 # sources/scraper only
-scrapy==2.5.0
+scrapy==2.17.0
 # transitive (requests, selenium, scrapy)
 urllib3==2.8.0
 # Not imported by FirmAE's own code; presumably needed by the analyses/routersploit
 # submodule (unverified). Do not remove without testing routersploit.
-cryptography==3.4.7
-Flask==2.0.1
-werkzeug==2.0.3
-future==0.18.2
-paramiko==2.7.2
-pycryptodome==3.10.1
+cryptography==51.0.0
+Flask==3.1.3
+werkzeug==3.1.9
+future==1.0.0
+paramiko==5.0.0
+pycryptodome==3.23.0
 pysnmp==4.4.12
 bluepy==1.3.0

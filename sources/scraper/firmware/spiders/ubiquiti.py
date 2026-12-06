@@ -5,7 +5,7 @@ from firmware.items import FirmwareImage
 from firmware.loader import FirmwareLoader
 
 import json
-import urlparse
+from urllib import parse as urlparse
 
 
 class UbiquitiSpider(Spider):
@@ -23,7 +23,7 @@ class UbiquitiSpider(Spider):
                 callback=self.parse_json)
 
     def parse_json(self, response):
-        json_response = json.loads(response.body_as_unicode())
+        json_response = json.loads(response.text)
 
         if "products" in json_response:
             for product in json_response["products"]:

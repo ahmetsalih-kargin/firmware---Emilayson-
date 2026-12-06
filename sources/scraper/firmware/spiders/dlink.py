@@ -5,7 +5,7 @@ from firmware.items import FirmwareImage
 from firmware.loader import FirmwareLoader
 
 import json
-import urlparse
+from urllib import parse as urlparse
 
 
 class DLinkSpider(Spider):
@@ -15,7 +15,7 @@ class DLinkSpider(Spider):
 
     custom_settings = {"CONCURRENT_REQUESTS": 3}
 
-    def start_requests(self):
+    async def start(self):
         for url in self.start_urls:
             yield Request(url, cookies={'ServiceTypecookies': "ServiceType=2&ServiceTypeshow=1"}, dont_filter=True)
 
@@ -45,7 +45,7 @@ class DLinkSpider(Spider):
 
     def parse_json(self, response):
         mib = None
-        json_response = json.loads(response.body_as_unicode())
+        json_response = json.loads(response.text)
 
         for entry in reversed(json_response["item"]):
             for file in reversed(entry["file"]):

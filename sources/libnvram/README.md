@@ -36,7 +36,15 @@ compilation.
 Usage
 =====
 
-Build the library, and copy it into the firmware image:
+FirmAE's host installer builds both guest libraries for armel, mipseb and
+mipsel. To rebuild them from an existing checkout, install the Ubuntu packages
+`gcc-arm-linux-gnueabi`, `gcc-mips-linux-gnu` and `gcc-mipsel-linux-gnu`, then
+run `make -C sources/libnvram guest` from the repository root. Image creation
+prefers these files in `binaries/local/`. The checksum-verified upstream
+downloads in `binaries/` are a fallback and predate the source fixes.
+Existing disk images keep their embedded library until the image is rebuilt.
+
+For a manually built single-architecture image, copy its guest library:
 
 `cp libnvram.so /firmadyne/libnvram.so`
 

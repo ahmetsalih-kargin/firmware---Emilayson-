@@ -5,7 +5,7 @@ from firmware.items import FirmwareImage
 from firmware.loader import FirmwareLoader
 
 import json
-import urlparse
+from urllib import parse as urlparse
 
 class TPLinkENSpider(Spider):
     name = "tp-link_en"
@@ -26,7 +26,7 @@ class TPLinkENSpider(Spider):
                 callback=self.parse_json)
 
     def parse_json(self, response):
-        json_response = json.loads(response.body_as_unicode())
+        json_response = json.loads(response.text)
 
         if json_response:
             for entry in json_response:

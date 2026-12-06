@@ -26,7 +26,7 @@ class BuffaloSpider(Spider):
                                                 callback=self.parse_product)
 
     def parse_product(self, response):
-        json_response = json.loads(response.body_as_unicode())
+        json_response = json.loads(response.text)
 
         if json_response["success"]:
             for prod in json_response["product_downloads"]:

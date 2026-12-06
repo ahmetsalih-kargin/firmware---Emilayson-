@@ -1,5 +1,6 @@
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <mntent.h>
 #include <stdarg.h>
@@ -55,16 +56,9 @@ static void firmae_load_env()
     is_load_env = 1;
 }
 
-static int sem_get() {
+static int sem_get(void) {
     int key, semid = 0;
     unsigned int timeout = 0;
-    struct semid_ds seminfo;
-    union semun {
-        int val;
-        struct semid_ds *buf;
-        unsigned short *array;
-        struct seminfo *__buf;
-    } semun;
     struct sembuf sembuf = {
         .sem_num = 0,
         .sem_op = 1,
@@ -81,7 +75,6 @@ static int sem_get() {
 
     // Get the semaphore using the key
     if ((semid = semget(key, 1, IPC_CREAT | IPC_EXCL | 0666)) >= 0) {
-        semun.val = 1;
         // Unlock the semaphore and set the sem_otime field
         if (semop(semid, &sembuf, 1) == -1) {
             PRINT_MSG("%s\n", "Unable to initialize semaphore!");
@@ -97,14 +90,12 @@ static int sem_get() {
             return semid;
         }
 
-        semun.buf = &seminfo;
-        // Wait for the semaphore to be initialized
+        // The creator's first semop sets sempid. GETPID avoids passing a
+        // libc-specific semid_ds layout across the guest ABI.
         while (timeout++ < IPC_TIMEOUT) {
-            semctl(semid, 0, IPC_STAT, semun);
-
-            if (semun.buf && semun.buf->sem_otime != 0) {
-                break;
-            }
+            int owner = semctl(semid, 0, GETPID);
+            if (owner < 0) return -1;
+            if (owner > 0) return semid;
         }
         if  (timeout >= IPC_TIMEOUT)
             PRINT_MSG("Waiting for semaphore timeout (Key: %x, Semaphore: %x)...\n", key, semid);
@@ -113,21 +104,23 @@ static int sem_get() {
     return (timeout < IPC_TIMEOUT) ? semid : -1;
 }
 
-static void sem_lock() {
+static int sem_lock(void) {
     int semid;
     struct sembuf sembuf = {
         .sem_num = 0,
         .sem_op = -1,
         .sem_flg = SEM_UNDO,
     };
+    char mount_buf[BUFFER_SIZE];
     struct mntent entry, *ent;
     FILE *mnt = NULL;
 
     // If not initialized, check for existing mount before triggering NVRAM init
     if (!init) {
         if ((mnt = setmntent("/proc/mounts", "r"))) {
-            while ((ent = getmntent_r(mnt, &entry, temp, BUFFER_SIZE))) {
-                if (!strncmp(ent->mnt_dir, MOUNT_POINT, sizeof(MOUNT_POINT) - 2)) {
+            while ((ent = getmntent_r(mnt, &entry, mount_buf, sizeof(mount_buf)))) {
+                if (strlen(ent->mnt_dir) == sizeof(MOUNT_POINT) - 2 &&
+                    !strncmp(ent->mnt_dir, MOUNT_POINT, sizeof(MOUNT_POINT) - 2)) {
                     init = 1;
                     PRINT_MSG("%s\n", "Already initialized!");
                     endmntent(mnt);
@@ -142,41 +135,27 @@ static void sem_lock() {
     }
 
 cont:
-    // Must get sempahore after NVRAM initialization, mounting will change ID
     if ((semid = sem_get()) == -1) {
         PRINT_MSG("%s\n", "Unable to get semaphore!");
-        return;
+        return -1;
     }
-
-//    PRINT_MSG("%s\n", "Locking semaphore...");
-
-    if (semop(semid, &sembuf, 1) == -1) {
+    while (semop(semid, &sembuf, 1) == -1) {
+        if (errno == EINTR) continue;
         PRINT_MSG("%s\n", "Unable to lock semaphore!");
+        return -1;
     }
-
-    return;
+    return semid;
 }
 
-static void sem_unlock() {
-    int semid;
-    struct sembuf sembuf = {
-        .sem_num = 0,
-        .sem_op = 1,
-        .sem_flg = SEM_UNDO,
-    };
-
-    if ((semid = sem_get(NULL)) == -1) {
-        PRINT_MSG("%s\n", "Unable to get semaphore!");
-        return;
+static void sem_unlock(int semid) {
+    struct sembuf op = { .sem_num = 0, .sem_op = 1, .sem_flg = SEM_UNDO };
+    if (semid >= 0) {
+        while (semop(semid, &op, 1) == -1) {
+            if (errno == EINTR) continue;
+            PRINT_MSG("%s\n", "Unable to unlock semaphore!");
+            break;
+        }
     }
-
-//    PRINT_MSG("%s\n", "Unlocking semaphore...");
-
-    if (semop(semid, &sembuf, 1) == -1) {
-        PRINT_MSG("%s\n", "Unable to unlock semaphore!");
-    }
-
-    return;
 }
 
 int nvram_init(void) {
@@ -190,10 +169,11 @@ int nvram_init(void) {
     }
     init = 1;
 
-    sem_lock();
+    int semid = sem_lock();
 
-    if (mount("tmpfs", MOUNT_POINT, "tmpfs", MS_NOEXEC | MS_NOSUID | MS_SYNCHRONOUS, "") == -1) {
-        sem_unlock();
+    if (mount("tmpfs", MOUNT_POINT, "tmpfs", MS_NOEXEC | MS_NOSUID | MS_NODEV | MS_SYNCHRONOUS, "") == -1) {
+        sem_unlock(semid);
+        init = 0;
         PRINT_MSG("Unable to mount tmpfs on mount point %s!\n", MOUNT_POINT);
         return E_FAILURE;
     }
@@ -206,7 +186,7 @@ int nvram_init(void) {
         fclose(f);
     }
 
-    sem_unlock();
+    sem_unlock(semid);
 
     return nvram_set_default();
 }
@@ -230,16 +210,16 @@ int nvram_clear(void) {
 
     PRINT_MSG("%s\n", "Clearing NVRAM...");
 
-    sem_lock();
+    int semid = sem_lock();
 
     if (!(dir = opendir(MOUNT_POINT))) {
-        sem_unlock();
+        sem_unlock(semid);
         PRINT_MSG("Unable to open directory %s!\n", MOUNT_POINT);
         return E_FAILURE;
     }
 
     while ((entry = readdir(dir))) {
-        if (!strncmp(entry->d_name, ".", 1) || !strcmp(entry->d_name, "..")) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) {
             PRINT_MSG("Skipping %s\n", entry->d_name);
             continue;
         }
@@ -256,7 +236,7 @@ int nvram_clear(void) {
     }
 
     closedir(dir);
-    sem_unlock();
+    sem_unlock(semid);
     return ret;
 }
 
@@ -265,84 +245,53 @@ int nvram_close(void) {
     return E_SUCCESS;
 }
 
+/* Find a complete entry without modifying the stored list. */
+static char *list_entry(char *list, const char *val) {
+    size_t len = strlen(val);
+    for (char *p = list; *p;) {
+        char *sep = strchr(p, (unsigned char)LIST_SEP[0]);
+        size_t n = sep ? (size_t)(sep - p) : strlen(p);
+        if (n == len && !memcmp(p, val, n)) return p;
+        if (!sep) break;
+        p = sep + 1;
+    }
+    return NULL;
+}
+
 int nvram_list_add(const char *key, const char *val) {
-    char *pos;
-
-    PRINT_MSG("%s = %s + %s\n", val, temp, key);
-
-    if (nvram_get_buf(key, temp, BUFFER_SIZE) != E_SUCCESS) {
-        return nvram_set(key, val);
-    }
-
-    if (!key || !val) {
-        return E_FAILURE;
-    }
-
-    if (strlen(temp) + 1 + strlen(val) + 1 > BUFFER_SIZE) {
-        return E_FAILURE;
-    }
-
-    // This will overwrite the temp buffer, but it is OK
-    if (nvram_list_exist(key, val, LIST_MAGIC) != NULL) {
-        return E_SUCCESS;
-    }
-
-    // Replace terminating NULL of list with LIST_SEP
-    pos = temp + strlen(temp);
-    if (pos != temp) {
-        *pos++ = LIST_SEP[0];
-    }
-
-    if (strcpy(pos, val) != pos) {
-        return E_FAILURE;
-    }
-
-    return nvram_set(key, temp);
+    char list[BUFFER_SIZE];
+    if (!key || !val || strchr(val, (unsigned char)LIST_SEP[0])) return E_FAILURE;
+    if (nvram_get_buf(key, list, sizeof(list)) != E_SUCCESS) list[0] = '\0';
+    if (list_entry(list, val)) return E_SUCCESS;
+    size_t used = strlen(list);
+    size_t prefix = used + (used != 0);
+    if (strlen(val) >= sizeof(list) - prefix) return E_FAILURE;
+    if (used) list[used] = LIST_SEP[0];
+    strcpy(list + prefix, val);
+    return nvram_set(key, list);
 }
 
 char *nvram_list_exist(const char *key, const char *val, int magic) {
-    char *pos = NULL;
-
-    if (nvram_get_buf(key, temp, BUFFER_SIZE) != E_SUCCESS) {
-        return E_FAILURE;
+    if (!val || nvram_get_buf(key, temp, sizeof(temp)) != E_SUCCESS) return NULL;
+    char *entry = list_entry(temp, val);
+    if (entry && (unsigned)magic == LIST_MAGIC) {
+        entry[strlen(val)] = '\0';
+        return entry;
     }
-
-    PRINT_MSG("%s ?in %s (%s)\n", val, key, temp);
-
-    if (!val) {
-        return (magic == LIST_MAGIC) ? NULL : (char *) E_FAILURE;
-    }
-
-    while ((pos = strtok(!pos ? temp : NULL, LIST_SEP))) {
-        if (!strcmp(pos + 1, val)) {
-            return (magic == LIST_MAGIC) ? pos + 1 : (char *) E_SUCCESS;
-        }
-    }
-
-    return (magic == LIST_MAGIC) ? NULL : (char *) E_FAILURE;
+    return entry ? (char *)E_SUCCESS : NULL;
 }
 
 int nvram_list_del(const char *key, const char *val) {
-    char *pos;
-
-    if (nvram_get_buf(key, temp, BUFFER_SIZE) != E_SUCCESS) {
-        return E_SUCCESS;
-    }
-
-    PRINT_MSG("%s = %s - %s\n", key, temp, val);
-
-    if (!val) {
-        return E_FAILURE;
-    }
-
-    // This will overwrite the temp buffer, but it is OK.
-    if ((pos = nvram_list_exist(key, val, LIST_MAGIC))) {
-        while (*pos && *pos != LIST_SEP[0]) {
-            *pos++ = LIST_SEP[0];
-        }
-    }
-
-    return nvram_set(key, temp);
+    char list[BUFFER_SIZE];
+    if (!key || !val) return E_FAILURE;
+    if (nvram_get_buf(key, list, sizeof(list)) != E_SUCCESS) return E_SUCCESS;
+    char *entry = list_entry(list, val);
+    if (!entry) return E_SUCCESS;
+    char *end = entry + strlen(val);
+    if (*end) memmove(entry, end + 1, strlen(end + 1) + 1);
+    else if (entry == list) *entry = '\0';
+    else entry[-1] = '\0';
+    return nvram_set(key, list);
 }
 
 char *nvram_get(const char *key) {
@@ -378,32 +327,54 @@ char *nvram_default_get(const char *key, const char *val) {
     return NULL;
 }
 
+/* Each key names one entry immediately underneath MOUNT_POINT. */
+static int key_path(char path[PATH_MAX], const char *key) {
+    if (!key || !*key || strchr(key, '/') || !strcmp(key, ".") || !strcmp(key, ".."))
+        return 0;
+    size_t n = strlen(key);
+    if (n > NAME_MAX || n > PATH_MAX - sizeof(MOUNT_POINT)) return 0;
+    memcpy(path, MOUNT_POINT, sizeof(MOUNT_POINT) - 1);
+    memcpy(path + sizeof(MOUNT_POINT) - 1, key, n + 1);
+    return 1;
+}
+
+static FILE *open_key(const char *path, int writing) {
+    int flags = writing ? O_WRONLY | O_CREAT : O_RDONLY;
+    int fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK, 0666);
+    if (fd < 0) return NULL;
+    /* The store is a nodev tmpfs. O_NOFOLLOW rejects links; a pipe cannot
+       seek. Avoid struct stat here: its layout varies between guest libcs. */
+    FILE *f = NULL;
+    if (lseek(fd, 0, SEEK_CUR) >= 0 &&
+        (!writing || ftruncate(fd, 0) == 0))
+        f = fdopen(fd, writing ? "wb" : "rb");
+    if (!f) close(fd);
+    return f;
+}
+
 int nvram_get_buf(const char *key, char *buf, size_t sz) {
     char path[PATH_MAX] = MOUNT_POINT;
     FILE *f;
     if (!is_load_env) firmae_load_env();
 
-    if (!buf) {
+    if (!buf || !sz) {
         PRINT_MSG("NULL output buffer, key: %s!\n", key);
         return E_FAILURE;
     }
 
     if (!key) {
-        PRINT_MSG("NULL input key, buffer: %s!\n", buf);
-        if (firmae_nvram)
-            return E_SUCCESS;
-        else
-            return E_FAILURE;
+        if (firmae_nvram) buf[0] = '\0';
+        return firmae_nvram ? E_SUCCESS : E_FAILURE;
     }
 
     PRINT_MSG("%s\n", key);
 
-    strncat(path, key, ARRAY_SIZE(path) - ARRAY_SIZE(MOUNT_POINT) - 1);
+    if (!key_path(path, key)) return E_FAILURE;
 
-    sem_lock();
+    int semid = sem_lock();
 
-    if ((f = fopen(path, "rb")) == NULL) {
-        sem_unlock();
+    if ((f = open_key(path, 0)) == NULL) {
+        sem_unlock(semid);
         PRINT_MSG("Unable to open key: %s! Set default value to \"\"\n", path);
         if (firmae_nvram)
         {
@@ -418,19 +389,20 @@ int nvram_get_buf(const char *key, char *buf, size_t sz) {
     }
     else
     {
-        PRINT_MSG("\n\n[NVRAM] %d %s\n\n", strlen(key), key);
+        PRINT_MSG("\n\n[NVRAM] %zu %s\n\n", strlen(key), key);
     }
 
-    if (fgets(buf, sz, f) != buf) {
+    int result = E_SUCCESS;
+    if (fgets(buf, sz > INT_MAX ? INT_MAX : (int)sz, f) != buf) {
+        if (ferror(f)) result = E_FAILURE;
         buf[0] = '\0';
     }
 
     fclose(f);
-    sem_unlock();
+    sem_unlock(semid);
 
     PRINT_MSG("= \"%s\"\n", buf);
-
-    return E_SUCCESS;
+    return result;
 }
 
 int nvram_get_int(const char *key) {
@@ -445,24 +417,24 @@ int nvram_get_int(const char *key) {
 
     PRINT_MSG("%s\n", key);
 
-    strncat(path, key, ARRAY_SIZE(path) - ARRAY_SIZE(MOUNT_POINT) - 1);
+    if (!key_path(path, key)) return E_FAILURE;
 
-    sem_lock();
+    int semid = sem_lock();
 
-    if ((f = fopen(path, "rb")) == NULL) {
-        sem_unlock();
+    if ((f = open_key(path, 0)) == NULL) {
+        sem_unlock(semid);
         PRINT_MSG("Unable to open key: %s!\n", path);
         return E_FAILURE;
     }
 
     if (fread(&ret, sizeof(ret), 1, f) != 1) {
         fclose(f);
-        sem_unlock();
+        sem_unlock(semid);
         PRINT_MSG("Unable to read key: %s!\n", path);
         return E_FAILURE;
     }
     fclose(f);
-    sem_unlock();
+    sem_unlock(semid);
 
     PRINT_MSG("= %d\n", ret);
 
@@ -481,56 +453,44 @@ int nvram_getall(char *buf, size_t len) {
         return E_FAILURE;
     }
 
-    sem_lock();
+    int semid = sem_lock();
 
     if (!(dir = opendir(MOUNT_POINT))) {
-        sem_unlock();
+        sem_unlock(semid);
         PRINT_MSG("Unable to open directory %s!\n", MOUNT_POINT);
         return E_FAILURE;
     }
 
-    while ((entry = readdir(dir))) {
-        if (!strncmp(entry->d_name, ".", 1) || !strcmp(entry->d_name, "..")) {
-            continue;
+    buf[0] = '\0';
+    int result = E_SUCCESS;
+    for (;;) {
+        errno = 0;
+        entry = readdir(dir);
+        if (!entry) {
+            if (errno) result = E_FAILURE;
+            break;
         }
-
-        strncpy(path + strlen(MOUNT_POINT), entry->d_name, ARRAY_SIZE(path) - ARRAY_SIZE(MOUNT_POINT) - 1);
-        path[PATH_MAX - 1] = '\0';
-
-        if ((ret = snprintf(buf + pos, len - pos, "%s=", entry->d_name)) != strlen(entry->d_name) + 1) {
-            closedir(dir);
-            sem_unlock();
-            PRINT_MSG("Unable to append key %s!\n", buf + pos);
-            return E_FAILURE;
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        size_t key_len = strlen(entry->d_name);
+        if (len - pos < key_len + 2 || !key_path(path, entry->d_name) ||
+            !(f = open_key(path, 0))) {
+            result = E_FAILURE;
+            break;
         }
-
-        pos += ret;
-
-        if ((f = fopen(path, "rb")) == NULL) {
-            closedir(dir);
-            sem_unlock();
-            PRINT_MSG("Unable to open key: %s!\n", path);
-            return E_FAILURE;
-        }
-
-        if (!(ret = fread(temp, sizeof(*temp), BUFFER_SIZE, f))) {
-            fclose(f);
-            closedir(dir);
-            sem_unlock();
-            PRINT_MSG("Unable to read key: %s!\n", path);
-            return E_FAILURE;
-        }
-
-        memcpy(buf + pos, temp, ret);
-        buf[pos + ret] = '\0';
-        pos += ret + 1;
-
+        memcpy(buf + pos, entry->d_name, key_len);
+        pos += key_len;
+        buf[pos++] = '=';
+        ret = fread(buf + pos, 1, len - pos - 1, f);
+        if (fgetc(f) != EOF || ferror(f)) result = E_FAILURE;
         fclose(f);
+        pos += ret;
+        buf[pos++] = '\0';
+        if (result == E_FAILURE) break;
     }
-
+    if (pos < len) buf[pos] = '\0';
     closedir(dir);
-    sem_unlock();
-    return E_SUCCESS;
+    sem_unlock(semid);
+    return result;
 }
 
 int nvram_set(const char *key, const char *val) {
@@ -544,26 +504,26 @@ int nvram_set(const char *key, const char *val) {
 
     PRINT_MSG("%s = \"%s\"\n", key, val);
 
-    strncat(path, key, ARRAY_SIZE(path) - ARRAY_SIZE(MOUNT_POINT) - 1);
+    if (!key_path(path, key)) return E_FAILURE;
 
-    sem_lock();
+    int semid = sem_lock();
 
-    if ((f = fopen(path, "wb")) == NULL) {
-        sem_unlock();
+    if ((f = open_key(path, 1)) == NULL) {
+        sem_unlock(semid);
         PRINT_MSG("Unable to open key: %s!\n", path);
         return E_FAILURE;
     }
 
     if (fwrite(val, sizeof(*val), strlen(val), f) != strlen(val)) {
         fclose(f);
-        sem_unlock();
+        sem_unlock(semid);
         PRINT_MSG("Unable to write value: %s to key: %s!\n", val, path);
         return E_FAILURE;
     }
 
-    fclose(f);
-    sem_unlock();
-    return E_SUCCESS;
+    int closed = fclose(f);
+    sem_unlock(semid);
+    return closed == 0 ? E_SUCCESS : E_FAILURE;
 }
 
 int nvram_set_int(const char *key, const int val) {
@@ -577,26 +537,26 @@ int nvram_set_int(const char *key, const int val) {
 
     PRINT_MSG("%s = %d\n", key, val);
 
-    strncat(path, key, ARRAY_SIZE(path) - ARRAY_SIZE(MOUNT_POINT) - 1);
+    if (!key_path(path, key)) return E_FAILURE;
 
-    sem_lock();
+    int semid = sem_lock();
 
-    if ((f = fopen(path, "wb")) == NULL) {
-        sem_unlock();
+    if ((f = open_key(path, 1)) == NULL) {
+        sem_unlock(semid);
         PRINT_MSG("Unable to open key: %s!\n", path);
         return E_FAILURE;
     }
 
     if (fwrite(&val, sizeof(val), 1, f) != 1) {
         fclose(f);
-        sem_unlock();
+        sem_unlock(semid);
         PRINT_MSG("Unable to write value: %d to key: %s!\n", val, path);
         return E_FAILURE;
     }
 
-    fclose(f);
-    sem_unlock();
-    return E_SUCCESS;
+    int closed = fclose(f);
+    sem_unlock(semid);
+    return closed == 0 ? E_SUCCESS : E_FAILURE;
 }
 
 int nvram_set_default(void) {
@@ -646,17 +606,18 @@ int nvram_set_default(void) {
         char *file_type;
         while (fgets(line, sizeof line, file) != NULL)
         {
-            line[strlen(line) - 1] = '\0';
+            line[strcspn(line, "\r\n")] = '\0';
             nvram_file = strtok(line, " ");
             file_type = strtok(NULL, " ");
             file_type = strtok(NULL, " ");
 
-            if (access(nvram_file, R_OK) == -1)
+            if (!nvram_file || !file_type || access(nvram_file, R_OK) == -1)
                 continue;
 
             if (strstr(file_type, "ELF") == NULL)
                 PRINT_MSG("Loading from default configuration file: %s = %d!\n", nvram_file, parse_nvram_from_file(nvram_file));
         }
+        fclose(file);
     }
 
     return nvram_set_default_image();
@@ -701,9 +662,9 @@ static int nvram_set_default_builtin(void) {
 
 static int nvram_set_default_image(void) {
     PRINT_MSG("%s\n", "Copying overrides from defaults folder!");
-    sem_lock();
+    int semid = sem_lock();
     system("/bin/cp "OVERRIDE_POINT"* "MOUNT_POINT);
-    sem_unlock();
+    sem_unlock(semid);
     return E_SUCCESS;
 }
 
@@ -728,15 +689,15 @@ int nvram_unset(const char *key) {
 
     PRINT_MSG("%s\n", key);
 
-    strncat(path, key, ARRAY_SIZE(path) - ARRAY_SIZE(MOUNT_POINT) - 1);
+    if (!key_path(path, key)) return E_FAILURE;
 
-    sem_lock();
+    int semid = sem_lock();
     if (unlink(path) == -1 && errno != ENOENT) {
-        sem_unlock();
+        sem_unlock(semid);
         PRINT_MSG("Unable to unlink %s!\n", path);
         return E_FAILURE;
     }
-    sem_unlock();
+    sem_unlock(semid);
     return E_SUCCESS;
 }
 
@@ -752,7 +713,7 @@ int nvram_match(const char *key, const char *val) {
 
     PRINT_MSG("%s (%s) ?= \"%s\"\n", key, temp, val);
 
-    if (strncmp(temp, val, BUFFER_SIZE)) {
+    if (!val || strncmp(temp, val, BUFFER_SIZE)) {
         PRINT_MSG("%s\n", "false");
         return E_FAILURE;
     }
@@ -772,62 +733,41 @@ int nvram_invmatch(const char *key, const char *val) {
 }
 
 int nvram_commit(void) {
-    sem_lock();
+    int semid = sem_lock();
     sync();
-    sem_unlock();
+    sem_unlock(semid);
 
     return E_SUCCESS;
 }
 
 int parse_nvram_from_file(const char *file)
 {
-    FILE *f;
-    char *buffer;
-    int fileLen=0;
+    FILE *f = fopen(file, "rb");
+    if (!f) return E_FAILURE;
 
-    if((f = fopen(file, "rb")) == NULL){
-        PRINT_MSG("Unable to open file: %s!\n", file);
-        return E_FAILURE;
+    /* NUL-delimited key=value records. Skip oversized or incomplete records
+       as a unit so a suffix can never become a different setting. */
+    char record[2048];
+    size_t used = 0;
+    int ch, result = E_SUCCESS;
+    while ((ch = fgetc(f)) != EOF) {
+        if (ch != 0) {
+            if (used < sizeof(record)) record[used++] = (char)ch;
+            continue;
+        }
+        if (used && used < sizeof(record)) {
+            record[used] = '\0';
+            char *value = strchr(record, '=');
+            if (value && value != record) {
+                *value++ = '\0';
+                if (nvram_set(record, value) != E_SUCCESS) result = E_FAILURE;
+            }
+        }
+        used = 0;
     }
-
-    /* Get file length */
-    fseek(f, 0, SEEK_END);
-    fileLen = ftell(f);
-    rewind(f);
-
-    /* Allocate memory */
-    buffer = (char*)malloc(sizeof(char) *fileLen);
-    fread(buffer, 1, fileLen, f);
+    if (ferror(f)) result = E_FAILURE;
     fclose(f);
-
-    /* split the buffer including null byte */
-    #define LEN 1024
-    int i=0,j=0,k=0; int left = 1;
-    char *key="", *val="";
-    char larr[LEN]="", rarr[LEN]="";
-
-    for(i=0; i < fileLen; i++)
-    {
-        char tmp[4];
-        sprintf(tmp, "%c", *(buffer+i));
-
-        if (left==1 && j<LEN)
-            larr[j++] = tmp[0];
-        else if(left==0 && k<LEN)
-            rarr[k++] = tmp[0];
-
-        if(!memcmp(tmp,"=",1)){
-            left=0;
-            larr[j-1]='\0';
-        }
-        if (!memcmp(tmp,"\x00",1)){
-            key = larr; val = rarr;
-            nvram_set(key, val);
-            j=0; k=0; left=1;
-            memset(larr, 0, LEN); memset(rarr, 0, LEN);
-        }
-    }
-    return E_SUCCESS;
+    return result;
 }
 
 #ifdef FIRMAE_KERNEL

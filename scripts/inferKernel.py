@@ -1,52 +1,45 @@
 #!/usr/bin/env python3
 
-import sys
 import os
+from pathlib import Path
 import subprocess
-
-IID = -1
-
-
-def ParseInit(cmd, out):
-    for item in cmd.split(" "):
-        if item.find("init=/") != -1:
-            out.write(item + "\n")
+import sys
+import tempfile
 
 
-def ParseCmd():
-    if not os.path.exists("scratch/" + IID + "/kernelCmd"):
-        return
-    with open("scratch/" + IID + "/kernelCmd") as f:
-        out = open("scratch/{}/kernelInit".format(IID), "w")
-        cmds = f.read()
-        for cmd in cmds.split("\n")[:-1]:
-            ParseInit(cmd, out)
-        out.close()
-
-
-def kernel_strings(path):
-    """Lines of `strings <path>`, without a shell."""
-    out = subprocess.run(["strings", path], stdout=subprocess.PIPE, check=True)
-    return out.stdout.decode(errors="replace").splitlines()
+def infer_kernel(kernel, workdir):
+    # Kernel command lines are small. Discard entire oversized printable runs,
+    # including their continuation, without buffering a firmware-sized string.
+    max_line = 64 * 1024
+    with tempfile.TemporaryDirectory(dir=workdir) as stage:
+        staged = Path(stage)
+        with (staged / "kernelVersion").open("w") as versions, \
+                (staged / "kernelCmd").open("w") as commands, \
+                (staged / "kernelInit").open("w") as inits, \
+                subprocess.Popen(["strings", kernel], stdout=subprocess.PIPE) as proc:
+            with proc.stdout as output:
+                while raw := output.readline(max_line + 1):
+                    if len(raw) > max_line:
+                        while raw and not raw.endswith(b"\n"):
+                            raw = output.readline(max_line + 1)
+                        continue
+                    line = raw.rstrip(b"\n").decode(errors="replace")
+                    if "Linux version" in line:
+                        versions.write(line + "\n")
+                    if "init=/" in line:
+                        cmd = line.removeprefix('"').removesuffix('"')
+                        commands.write(cmd + "\n")
+                        for item in cmd.split(" "):
+                            if "init=/" in item:
+                                inits.write(item + "\n")
+            if proc.wait():
+                raise subprocess.CalledProcessError(proc.returncode, proc.args)
+        for path in staged.iterdir():
+            os.replace(path, workdir / path.name)
 
 
 if __name__ == "__main__":
-    # execute only if run as a script
-    IID = sys.argv[1]
-    if not (IID.isascii() and IID.isdigit()):
+    if len(sys.argv) != 2 or not (sys.argv[1].isascii() and sys.argv[1].isdigit()):
         sys.exit("usage: inferKernel.py <numeric image id>")
-    kernelPath = "./images/" + IID + ".kernel"
-    lines = kernel_strings(kernelPath)
-
-    # was: strings K | grep "Linux version" > scratch/IID/kernelVersion
-    with open("scratch/" + IID + "/kernelVersion", "w") as f:
-        f.writelines(l + "\n" for l in lines if "Linux version" in l)
-
-    # was: strings K | grep "init=/" | sed -e 's/^"//' -e 's/"$//' > scratch/IID/kernelCmd
-    def unquote(line):
-        line = line[1:] if line.startswith('"') else line
-        return line[:-1] if line.endswith('"') else line
-    with open("scratch/" + IID + "/kernelCmd", "w") as f:
-        f.writelines(unquote(l) + "\n" for l in lines if "init=/" in l)
-
-    ParseCmd()
+    iid = sys.argv[1]
+    infer_kernel(Path("images") / (iid + ".kernel"), Path("scratch") / iid)

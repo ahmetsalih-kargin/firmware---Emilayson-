@@ -95,11 +95,52 @@ def test_install_sh_postgres_is_started_before_the_psql_steps(repo_root):
     assert "does not listen on 172.17.0.1" in text
 
 
-def test_install_sh_binwalk_cleanup_uses_sudo(repo_root):
-    lines = code_lines(repo_root / "install.sh")
-    clean = [l for l in lines if "BINWALK_CLEANUP}\" = 1" in l]
-    assert len(clean) == 1 and "sudo rm -rf -- v2.3.4.tar.gz binwalk-2.3.4" in clean[0]
-    assert not [l for l in lines if re.search(r"(^|[^o] )rm -rf v2\.3\.4", l)]
+def test_host_uses_verified_install_sources(repo_root):
+    text = "\n".join(code_lines(repo_root / "install.sh"))
+    assert "apt install -y binwalk python3-binwalk python3-seccomp || exit 1" in text
+    assert "bash core/install-sasquatch.sh || exit 1" in text
+    assert "bash core/install-chrome.sh || exit 1" in text
+    assert "chromedriver_linux64.zip" not in text and "wget https://" not in text
+
+
+@pytest.mark.linux
+def test_chrome_rejects_other_signing_keys_before_install(repo_root, tmp_path):
+    if shutil.which("gpg") is None:
+        pytest.skip("requires gpg")
+    home = tmp_path / "gnupg"
+    home.mkdir(mode=0o700)
+    gpg = ["gpg", "--batch", "--homedir", str(home)]
+    subprocess.run(gpg + ["--passphrase", "", "--quick-generate-key", "Test signer",
+                          "ed25519", "cert", "1d"], check=True, capture_output=True)
+    key = tmp_path / "other-key"
+    key.write_bytes(subprocess.check_output(gpg + ["--export"]))
+    (tmp_path / "wget").write_text('#!/bin/sh\ncp "$TEST_KEY" "$3"\n')
+    (tmp_path / "install").write_text('#!/bin/sh\ntouch "$INSTALL_CALLED"\nexit 1\n')
+    for tool in ("wget", "install"):
+        (tmp_path / tool).chmod(0o755)
+    marker = tmp_path / "installed"
+    env = dict(os.environ, TEST_KEY=str(key), INSTALL_CALLED=str(marker),
+               PATH=str(tmp_path) + os.pathsep + os.environ["PATH"])
+    res = subprocess.run(["bash", str(repo_root / "core/install-chrome.sh")],
+                         env=env, capture_output=True, timeout=30)
+    assert res.returncode != 0 and not marker.exists()
+
+
+@pytest.mark.linux
+def test_sasquatch_rejects_incorrect_archive_before_build(repo_root, tmp_path):
+    helper = repo_root / "core/install-sasquatch.sh"
+    commit = re.search(r"^SASQUATCH_COMMIT=(\w+)$", helper.read_text(), re.M).group(1)
+    (tmp_path / "git").write_text('#!/bin/sh\ncase "$1" in\n'
+                                 'clone) mkdir -p "$5";;\nrev-parse) echo "$TEST_COMMIT";;\nesac\n')
+    (tmp_path / "wget").write_text('#!/bin/sh\nprintf fixture > "$3"\n')
+    (tmp_path / "sed").write_text('#!/bin/sh\ntouch "$PROCEEDED"\nexit 1\n')
+    for tool in ("git", "wget", "sed"):
+        (tmp_path / tool).chmod(0o755)
+    marker = tmp_path / "proceeded"
+    env = dict(os.environ, LC_ALL="C", TEST_COMMIT=commit, PROCEEDED=str(marker),
+               PATH=str(tmp_path) + os.pathsep + os.environ["PATH"])
+    res = subprocess.run(["bash", str(helper)], env=env, capture_output=True, timeout=30)
+    assert b"FAILED" in res.stdout and res.returncode != 0 and not marker.exists()
 
 
 def test_requirements_dev_comment_is_not_stale(repo_root):
@@ -179,11 +220,11 @@ def test_pep668_guard_skipped_with_firmae_pip_args_which_reach_every_pip_call(pe
     assert res.returncode == 1
 
 
-def test_install_sh_binwalk_build_runs_in_a_subshell(repo_root):
+def test_install_sh_keeps_the_project_working_directory(repo_root):
     lines = code_lines(repo_root / "install.sh")
     assert not [l for l in lines if re.search(r"\bcd -\s*(#.*)?$", l)]
     text = "\n".join(lines)
-    assert "( cd binwalk-2.3.4" in text
+    assert "bash core/install-sasquatch.sh" in text
     assert "( cd ./analyses/routersploit" in text
 
 
@@ -205,10 +246,10 @@ def test_dockerfile_uses_a_keyring_and_no_chmod_777(repo_root):
     assert "apt-key" not in text
     assert "chmod 777" not in text
     assert "chmod 755 /usr/bin/sudo" in text
-    assert "signed-by=/usr/share/keyrings/google-chrome.gpg" in text
-    assert "gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg" in text
-    assert "apt-get install -y gnupg" in text
-    assert text.index("apt-get install -y gnupg") < text.index("gpg --dearmor")
+    helper = (repo_root / "core/install-chrome.sh").read_text()
+    assert "signed-by=/usr/share/keyrings/google-chrome.gpg" in helper
+    assert helper.index('--export "$fingerprint"') < helper.index('test -s "$work/google.gpg"') < helper.index("install -m 0644")
+    assert text.index("apt-get install -y gnupg") < text.index("RUN bash /tmp/install-chrome.sh")
     assert "COPY requirements.txt /tmp/requirements.txt" in text
     assert text.splitlines()[0] == "FROM ubuntu:24.04"
 
@@ -261,7 +302,8 @@ def test_dockerfile_has_no_package_missing_on_noble(repo_root):
 
 
 def test_dockerfile_builds_sasquatch_without_werror(repo_root):
-    run = next(r for r in dockerfile_runs(repo_root) if "sasquatch" in r and "build.sh" in r)
+    assert any("bash /tmp/install-sasquatch.sh" in r for r in dockerfile_runs(repo_root))
+    run = (repo_root / "core/install-sasquatch.sh").read_text()
     assert "sed -i 's/ -Werror//g' patches/patch0.txt" in run
     assert 'EXTRA_CFLAGS="-fcommon -Wno-error" ./build.sh' in run
     assert run.index("patch0.txt") < run.index("build.sh")
@@ -269,11 +311,10 @@ def test_dockerfile_builds_sasquatch_without_werror(repo_root):
 
 
 def test_dockerfile_pins_and_verifies_what_it_downloads_for_sasquatch(repo_root):
-    text = (repo_root / "core/Dockerfile").read_text()
-    commit = re.search(r"^ARG SASQUATCH_COMMIT=([0-9a-f]{40})$", text, re.M)
-    sha = re.search(r"^ARG SQUASHFS43_SHA256=([0-9a-f]{64})$", text, re.M)
+    run = (repo_root / "core/install-sasquatch.sh").read_text()
+    commit = re.search(r"^SASQUATCH_COMMIT=([0-9a-f]{40})$", run, re.M)
+    sha = re.search(r"^SQUASHFS43_SHA256=([0-9a-f]{64})$", run, re.M)
     assert commit and sha
-    run = next(r for r in dockerfile_runs(repo_root) if "sasquatch" in r and "build.sh" in r)
     assert "--depth" not in run                      # an older commit must be reachable
     order = ['git -c advice.detachedHead=false checkout --quiet "$SASQUATCH_COMMIT"',
              '[ "$(git rev-parse HEAD)" = "$SASQUATCH_COMMIT" ]',

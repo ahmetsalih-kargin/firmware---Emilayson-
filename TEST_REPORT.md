@@ -1,5 +1,58 @@
 # FirmAE Test Raporu
 
+## 6 Aralık 2026 — Web GUI için dört düzeltmenin doğrulanması
+
+WSL üzerinde `tests/unit/test_gui.py` ve `tests/unit/test_docker_helper.py` çalıştırıldı. **84 test geçti.**
+
+| Kontrol | Sonuç |
+|---|---|
+| Yerel erişim | Testler genel dinleme adreslerinin ve yabancı bir HTTP `Host` başlığının reddedildiğini doğruladı. Windows üzerinde hem IPv4 loopback hem de `::1` ile gerçek HTTP yüklemesi 201 döndürdü ve kaydedilen baytlar eşleşti. |
+| Dosya bütünlüğü | Kesilen ham ve multipart istekleri mevcut dosyayı korudu. Aynı ada eşzamanlı iki yükleme de 201 döndürdü. Son dosya bir isteğin tam içeriğiyle eşleşti ve geçici dizin kalmadı. |
+| Multipart bellek kullanımı | Windows üzerinde dosyadan dosyaya aktarımda `tracemalloc` ile ölçülen ayrıştırıcı tepe Python bellek tahsisi 1 MiB girdi için 403.784 bayt, 32 MiB için 401.936 bayttı. Parça sınırına bölünen ayraçlar, ikili içerik ve eksik kapanış ayrıca test edildi. |
+| Docker kapsamı | Docker Desktop üzerinde iki geçici, ağsız konteyner oluşturuldu. GUI etiketli konteyneri listeledi, günlüklerini okudu ve tam kimliğiyle kaldırdı. Adı `core-` ile başlayan etiketsiz konteyner listede görünmedi, günlük isteği reddedildi ve konteyner test temizliğine kadar oluşturulduğu durumda kaldı. |
+
+## 6 Aralık 2026 — Çıkarım çalışanının veritabanından ayrılması
+
+WSL2 Ubuntu ve Python 3.12.3 ile **2.338 test geçti**. Son kaynak kopyasında üç Linux test grubunda 791, 954 ve 591 test, sabitlenen Scrapy ortamında ayrıca iki test geçti.
+
+| Kontrol | Sonuç |
+|---|---|
+| Arşiv uyumu | Varsayılan ayrıcalıksız çalışanla oluşturulan DIR-868L (2.475 girdi) ve WNAP320 (1.200 girdi) arşivleri önceki referanslarla karşılaştırıldı. Her girdinin adı, türü ve bağlantı hedefi ile normal dosyaların SHA-256 özetleri eşleşti. |
+| PostgreSQL uyumu | Ayrı bir PostgreSQL kümesinde iki firmware için kök dosya sistemi ve kernel bayrakları yayımlanan dosyalarla eşleşti. Kernel açıklamaları sırasıyla Linux 2.6.36 ve 2.6.23 olarak korundu. Tekrar çalıştırmada imaj kimlikleri, açıklamalar ve mevcut arşiv dosyaları korundu. |
+| Docker çıkarımı | Güncel Dockerfile derlendi. Dış ağa kapalı FirmAE ve PostgreSQL 16 konteynerleri arasında yalnızca veritabanı soketi paylaşıldı. DIR-868L için 2.475, WNAP320 için 1.200 arşiv girdisi okundu. Her ikisinin kök dosya sistemi ve kernel bayrakları doğruydu. Kernel sürümleri sırasıyla 2.6.36 ve 2.6.23 olarak kaydedildi. Bu koşu çıkarım ve kayıt aşamalarını kapsar. |
+| Eşzamanlı kayıt | Aynı girdi için 16 kayıt çağrısı tek imaj kimliği döndürdü. Sonraki tekrar çağrısı imaj sıra numarasını ilerletmedi. |
+| Kesintiden kurtarma | Arşiv yayımlandıktan hemen sonra veritabanı yazma hatası benzetildi. Sonraki çalıştırmada aynı arşiv korundu ve eksik tamamlanma bayrağı yazıldı. |
+| Yetki sınırı | Çalışana verilen ortamda veritabanı ayarları bulunmadığı denetlendi. Filtreyi devralan gerçek alt süreçte IPv4 ve Unix soketi açma çağrıları `EPERM` ile reddedildi. Bozuk veya fazla uzun kernel açıklaması, kernel yayımlanmadan reddedildi. |
+
+## 4 Aralık 2026 — Bellek, güvenlik ve işlev doğrulaması
+
+WSL/Ubuntu üzerinde ana test koşusunda 2.320 test geçti. Sistem Python'unda Scrapy kurulu olmadığı için atlanan iki test, projenin sabitlediği Scrapy sürümüyle ayrı ortamda geçti. İki koşuda toplam 2.322 farklı test geçti. Son NVRAM uyumluluk düzeltmesinden sonra ilgili C sürücüsü ve bellek denetimleri ayrıca tekrar çalıştırıldı.
+
+| Alan | Düzeltilen sorun | Doğrulama |
+|---|---|---|
+| Konuk NVRAM kütüphanesi | Varsayılanları okurken ayrılan bellek ve açık kalan dosya tanıtıcısı, küçük tampona yazma, hatalı liste silme ve biçimli okumanın ters başarı kodu | Tekrarlı okuma, boş değer, tam sınır ve yetersiz tampon durumları C sürücüsünde sınandı. Ana makinede AddressSanitizer, LeakSanitizer ve UndefinedBehaviorSanitizer hata bildirmedi. |
+| Firmware çıkarımı | Kapatılmayan libmagic tanıtıcısı, kesilen işlemden sonra geçerli sayılan kısmi çıktılar, arama sırasında çıkarım ağacının dışına giden sembolik bağlar | İki üretici arşivi ayrıcalıksız kullanıcıyla açıldı. D-Link DIR-868L arşivinde 2.475, NETGEAR WNAP320 arşivinde 1.200 girdi elde edildi. Kesinti ve çıktı dizini davranışı için regresyon testleri eklendi. |
+| İmaj hazırlama | Ana makinedeki chroot içinde bazı komutların firmware dosya sisteminden seçilmesi, boşluk içeren adların parçalanması | Statik BusyBox ile ayrı kullanıcı ad alanında iki `FIRMAE_BOOT` ayarı sınandı. Ağ kapalı QEMU'da iki firmware de kendi `/sbin/init` ve `/etc/init.d/rcS` dosyasını çalıştırdı. |
+| Dosya dizini ve veritabanı | Arşiv işleme sırasında gereksiz bellek kullanımı ve bazı dosya adlarının yanlış normalleştirilmesi | Ayrı PostgreSQL kümesinde ARM için 2.332, MIPS için 1.111 dosya eşlemesi oluştu. İki imaj da yeniden içe aktarıldığında toplam 3.443 olarak kaldı. |
+| Firmware indirme | Eski Scrapy API kullanımı, yinelenen indirme ve yanlış ürün kaydının güncellenmesi | 36 spider yüklendi. Yerel HTTP yönlendirmesi üzerinden tek dosya indirildi ve içerik özeti doğrulandı. Ürün güncelleme testi doğru birincil anahtarı denetledi. |
+
+ARM little-endian, MIPS big-endian ve MIPS little-endian kütüphaneleri kaynak koddan derlendi. ARM ve MIPS big-endian üretici ortamlarında NVRAM yazma, okuma ve listeleme sınandı. Mevcut disk imajlarının yeni konuk kütüphanelerini alması için yeniden oluşturulması gerekir.
+
+Python 3.12'de çözülen 70 doğrudan ve dolaylı bağımlılık için `pip-audit` bilinen güvenlik açığı bildirmedi. İki üretici firmware'iyle ağsız açılış denemeleri 60 saniyeyle sınırlıydı.
+
+### Çıkarım ve kurulum düzeltmelerinden sonra
+
+Son regresyon koşusunda **2.327 test geçti**. Sistem Python'u üç grupta 951, 377 ve 997 testi çalıştırdı. Kalan iki test sabitlenen Scrapy 2.17.0 ile ayrı Python ortamında geçti. Scrapy bir bağımlılığından kullanımdan kalkacak bir API için uyarı verdi. Güncel ana makine kurulum betiğinin 86 testi ayrıca tekrar geçti.
+
+| Kontrol | Ölçüm |
+|---|---|
+| Varsayılan çıkarım hesabı | Ağsız Linux ad alanında root işlem hattı, kullanıcı ayarı verilmeden, ayrı PostgreSQL kümesiyle çalıştırıldı. `firmae-extract` hesabının çıkardığı DIR-868L ve WNAP320 arşivlerinde sırasıyla 2.475 ve 1.200 girdi bulundu. Ana süreç tamamlanan arşivleri root sahipliğiyle yayımladı. |
+| İndirme bütünlüğü | Google'ın sabitlenen birincil anahtarıyla gerçek APT depo imzası `gpgv` tarafından doğrulandı. Farklı bir anahtar verildiğinde kurulum, hatalı SquashFS arşivi verildiğinde derleme başlamadan durdu. |
+| Tekrarlı bellek testi | Yerel C sürücüsü yaklaşık iki dakikada 326.694 kez NVRAM varsayılanlarını işledi, değer okudu ve listeledi. Yaklaşık 17 saniye arayla alınan altı ölçümde RSS 1.652 KiB olarak kaldı. İşlem sırasında açık dosya sayısı 5–7 arasındaydı. |
+| DHCP ve TAP | Dış rotası olmayan bir Linux ağ ad alanında FirmAE'nin ürettiği ağ parametreleri ARM QEMU ve küçük bir BusyBox test konuğuyla çalıştırıldı. Konuk DHCP kirası aldı. Ayrı TAP denemesinde aynı ad alanındaki eşinden ICMP yanıtı aldı. |
+
+Üretici firmware'lerinin ağdaki yönetim arayüzleri, günler süren bellek davranışı ve gerçek MIPS little-endian firmware bu koşularda sınanmadı. Docker Desktop motoruna bağlantı kurulamadığı için güncel Docker imajı uçtan uca denenemedi. Sistemin paketlerini değiştiren tam ana makine kurulumu çalıştırılmadı. `analyses/routersploit` alt modülünün kaynakları çalışma kopyasında bulunmuyordu. Kalan ayrıcalık ve uyumluluk riskleri [güvenlik değerlendirmesinde](SECURITY.md) yer alıyor.
+
 > **Not (2026-11-17):** Faz 2–5 ve ikinci tur bölümlerindeki "commit edilmemiş" ifadeleri **ölçüm anını** anlatan tarihsel
 > kayıttır; kodun tamamı sonradan commit edilmiş ve `origin/refactor/hardening`'e push edilmiştir (HEAD `d9aaee7`, dalda 136 commit).
 > Güncel birim test sayısı en yeni bölümde yazılıdır (`ad1aad7`'de 1473, bkz. "Faz 4.3 / 4.4 / 4.5 — grup 2").
