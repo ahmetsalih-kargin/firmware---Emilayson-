@@ -6,6 +6,11 @@ All changes are relative to upstream `master` `653565b`. Step numbers refer to
 
 ## [Unreleased] — refactor/hardening
 
+### 10 Aralık 2026 — Çıkarım kotası ve konuk NVRAM uyumluluğu
+
+- Ayrıcalıksız çıkarım çalışanının geçici dosyaları tek kotayı paylaşır. Büyük firmware'ler için `FIRMAE_EXTRACT_TMP_MIB` ayarlanabilir. Bu sürümün varsayılan çıkarım yolu Landlock ABI 3 ve `tmpfs` bağlama desteği gerektirir.
+- D-Link DIR-860L B1'in OpenWrt kullanıcı alanında NVRAM anahtarı yazma ve listeleme hataları giderildi. Kütüphane dosya konumu, kesme ve dizin kayıtlarını Linux çağrılarıyla işler. Yeni konuk kütüphanelerini kullanmak için ilgili disk imajları yeniden oluşturulmalıdır.
+
 ### 6 Aralık 2026 — Web GUI erişimi, yüklemeler ve Docker yönetimi
 
 - GUI yalnızca `127.0.0.1`, `localhost` ve `::1` üzerinden başlatılabilir. HTTP sunucusu yerel bir `Host` başlığı ister.

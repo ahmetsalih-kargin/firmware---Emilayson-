@@ -1,5 +1,17 @@
 # FirmAE Test Raporu
 
+## 10 Aralık 2026 — Çıkarım kotası, MIPS little-endian ve Docker
+
+| Kontrol | Ölçülen sonuç |
+|---|---|
+| Kota ve veri bütünlüğü | 1 MiB'lık çalışma alanında farklı dizinlerdeki iki dosya toplam sınıra ulaştığında çekirdek `ENOSPC` döndürdü. 14 MiB kotada gerçek DIR-868L çıkarımı başladı, alan dolunca hata kodu 10 ile sonlandı. Arşiv yayımlanmadı, tamamlanma kaydı yazılmadı ve sonraki koşu için alan boş kaldı. |
+| Kesinti ve yazma sınırı | Bağlama noktasını bırakarak aniden çıkan test sürecinden sonra yeni koşu temiz bir alan aldı. Ayrı bir testte çalışanın alt süreci izin verilen dizine yazabildi, dışarıdaki dosyayı değiştirme ve kesme ile dışarıda dizin oluşturma istekleri reddedildi. |
+| Konuk NVRAM | D-Link DIR-860L B1 için OpenWrt 22.03.7 imajının SHA-256 özeti `3c90f76aaa81e83eed8e3a7eeba7db27d965d9b6a7d79fae0f30d732ba079671` olarak doğrulandı. Ağsız QEMU'da firmware'in kendi musl yükleyicisi ve BusyBox'ıyla ilk testte yazma, ilk düzeltmeden sonra listeleme başarısız oldu. Son sürümde anahtar yazıldı, değeri okundu ve listede doğrulandı. Aynı işlemler DIR-868L (ARM) ve WNAP320 (MIPS big-endian) üzerinde de geçti. [Firmware kaynağı](https://downloads.openwrt.org/releases/22.03.7/targets/ramips/mt7621/) |
+| Docker | Dış ağa kapalı testte DIR-868L, WNAP320 ve DIR-860L B1 için arşivlerde sırasıyla 2.475, 1.200 ve 1.360 girdi okundu. 10 Aralık'ta son konuk kütüphaneleri kaynaktan yeniden derlendi. DIR-868L ile temiz bir PostgreSQL veritabanı ve yeni disk imajı kullanılarak yapılan `run.sh -c` koşusu çıkış kodu 0 ile bitti. `192.168.0.1` adresinde web yanıtı alındı ve `web=true` kaydedildi. Aynı koşunun donanım profili GPIO, NVRAM ve MTD için `failing` bildirdi. |
+| NVRAM bellek ölçümü | Son kodla beş dakikada 27.575 yazma, okuma ve listeleme çevrimi tamamlandı. 20 örnekte RSS 1.784 KiB, açık dosya tanıtıcıları 3–5 arasındaydı. AddressSanitizer, LeakSanitizer ve UndefinedBehaviorSanitizer ile yerel C testi geçti. |
+
+Çıkarım, işlem hattı, Docker yardımcısı ve NVRAM için **213 farklı test geçti**. Normal kullanıcıyla 211 test geçti. Yönetici yetkisi gerektiren iki test (gerçek kota ve kesinti sonrası toparlanma) özel Linux bağlama alanında ayrıca geçti. Günler süren bir ölçüm alınmadı. Süreli NVRAM testini tekrarlamak için Linux üzerinde `FIRMAE_TEST_NVRAM_SOAK_SECONDS=300 python3 -m pytest -q -s tests/unit/test_libnvram.py` çalıştırılabilir.
+
 ## 6 Aralık 2026 — Web GUI için dört düzeltmenin doğrulanması
 
 WSL üzerinde `tests/unit/test_gui.py` ve `tests/unit/test_docker_helper.py` çalıştırıldı. **84 test geçti.**

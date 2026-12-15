@@ -56,9 +56,11 @@ getent passwd firmae-extract >/dev/null || sudo useradd --system --user-group --
 sudo apt install python3-seccomp
 ```
 
+Varsayılan çıkarım çalışanı Linux Landlock ABI 3 veya üzerini ve kota uygulanmış bir `tmpfs` bağlayabilen bir ortamı gerektirir. Girdi kopyası, geçici dosyalar ve çıkarılan arşiv aynı kotayı paylaşır. Varsayılan sınır 1024 MiB’dir. Büyük bir imaj için `FIRMAE_EXTRACT_TMP_MIB` değişkenini 1 ile 4096 arasında ayarlayabilirsin. Docker yardımcısı bu ayarı konteynere iletir. Kalıcı `images/` ve `scratch/` dizinleri ayrı disk alanı kullanır.
+
 ## Doğrulama ve teknik belgeler
 
-6 Aralık 2026 tarihli genel regresyon koşusunda **2.338 test**, GUI ve Docker yardımcısına yönelik ayrı koşuda **84 test** geçti. Docker’da D-Link DIR-868L (ARM) ve NETGEAR WNAP320 (MIPS) için çıkarılan arşivler ve PostgreSQL kayıtları doğrulandı. Bu Docker koşusu çıkarım ve kayıt aşamalarını kapsar. Gerçek MIPS little-endian firmware ve günler süren bellek kullanımı için doğrulama açıktır. [Test raporu](TEST_REPORT.md)
+Docker’da D-Link DIR-868L için **Check** koşusu web servisine kadar tamamlandı. Konuk NVRAM yazma, okuma ve listeleme işlemleri ARM, MIPS big-endian ve MIPS little-endian firmware ortamlarında doğrulandı. Son NVRAM bellek ölçümü beş dakika sürdü. Daha önceki genel regresyon ve GUI testlerinin sonuçları da tarihleriyle kayıtlıdır. [Test raporu](TEST_REPORT.md)
 
 | Belge | İçerik |
 | --- | --- |

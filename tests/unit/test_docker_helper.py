@@ -14,6 +14,7 @@ EVIL = "fw$(touch PWNED);`id`.bin"
 
 @pytest.fixture
 def dh(repo_root, tmp_path, monkeypatch):
+    monkeypatch.delenv("FIRMAE_EXTRACT_TMP_MIB", raising=False)
     spec = importlib.util.spec_from_file_location("docker_helper", repo_root / "docker-helper.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -214,16 +215,17 @@ def test_batch_exits_nonzero_when_a_firmware_fails(dh, monkeypatch, tmp_path):
 @pytest.mark.parametrize("env, expected", [
     ({}, []),
     ({"FIRMAE_DB_PORT": "5434"}, ["-e", "FIRMAE_DB_PORT"]),
+    ({"FIRMAE_EXTRACT_TMP_MIB": "256"}, ["-e", "FIRMAE_EXTRACT_TMP_MIB"]),
     ({"FIRMAE_DB_PASSWORD": "pw", "FIRMAE_DB_PORT": "5434"},
      ["-e", "FIRMAE_DB_PASSWORD", "-e", "FIRMAE_DB_PORT"]),
 ])
-def test_database_settings_are_passed_by_name(dh, monkeypatch, env, expected):
+def test_container_settings_are_passed_by_name(dh, monkeypatch, env, expected):
     helper, calls, _ = dh
     for name in ("FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT"):
         monkeypatch.delenv(name, raising=False)
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-    helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
+    helper.run_core(0, "-c", "auto", "/fw/x.bin", "docker0_x")
     run = calls[0]
     image = run.index("fcore")
     passed = [a for i, a in enumerate(run[:image]) if a == "-e" or (i and run[i - 1] == "-e")]

@@ -41,6 +41,49 @@ def restrict_worker_connections():
     policy.load()
 
 
+def restrict_worker_writes(workspace):
+    """Allow filesystem writes only on the private workspace and /dev/null.
+
+    Linux Landlock ABI 3 covers both writing and truncation. setpriv already
+    set no_new_privs. All subsequently spawned extraction tools inherit this.
+    """
+    import ctypes
+    import seccomp
+    import struct
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+
+    def syscall(name, *args):
+        number = seccomp.resolve_syscall(seccomp.Arch.NATIVE, "landlock_" + name)
+        if number < 0:
+            raise OSError(errno.ENOSYS, "libseccomp cannot resolve landlock_" + name)
+        result = libc.syscall(number, *args)
+        if result < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, "landlock_%s: %s" % (name, os.strerror(error)))
+        return result
+
+    if syscall("create_ruleset", None, 0, 1) < 3:
+        raise RuntimeError("extraction requires Landlock ABI 3 or newer")
+    # linux/landlock.h: WRITE_FILE (1), REMOVE_DIR through REFER (4..13),
+    # and TRUNCATE (14). Reads and execution keep their normal Unix checks.
+    file_write = (1 << 1) | (1 << 14)
+    mutations = file_write | sum(1 << bit for bit in range(4, 14))
+    attr = struct.pack("=Q", mutations)
+    rules = syscall("create_ruleset", attr, len(attr), 0)
+    try:
+        for path, rights in ((workspace, mutations), (os.devnull, file_write)):
+            fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+            try:
+                syscall("add_rule", rules, 1, struct.pack("=Qi", rights, fd), 0)
+            finally:
+                os.close(fd)
+        syscall("restrict_self", rules, 0)
+    finally:
+        os.close(rules)
+
+
 def archive_rootfs(base_name, root_dir):
     """images/<tag>.tar.gz from the extracted root filesystem.
 
@@ -565,8 +608,13 @@ class ExtractionItem(object):
                                   self.extractor.do_kernel,
                                   self.extractor.do_rootfs))
 
-            for module in binwalk.scan(self.item, *binwalk_args(),
-                    "-C", self.temp, signature=True, quiet=True):
+            modules = binwalk.scan(self.item, *binwalk_args(), "-C", self.temp,
+                                   signature=True, quiet=True)
+            if self.extractor.image_id:
+                space = os.statvfs(self.temp)
+                if space.f_bavail == 0 or space.f_favail == 0:
+                    raise OSError(errno.ENOSPC, "extraction workspace is full")
+            for module in modules:
                 directory = module.extractor.directory
                 if directory:
                     path = os.path.abspath(directory)
@@ -603,7 +651,9 @@ class ExtractionItem(object):
                         self._check_recursive(module, entry)
 
 
-        except Exception:
+        except Exception as exc:
+            if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise
             print ("ERROR: ", self.item)
             traceback.print_exc()
 
@@ -935,8 +985,9 @@ def main():
     if arg.image_id:
         try:
             restrict_worker_connections()
+            restrict_worker_writes(os.path.dirname(os.path.abspath(arg.output)))
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
-            print("Cannot isolate extraction worker (requires python3-seccomp): %s" % exc, file=sys.stderr)
+            print("Cannot isolate extraction worker: %s" % exc, file=sys.stderr)
             return 1
     elif not (arg.debug or psql_check(arg.sql)):
         return 1

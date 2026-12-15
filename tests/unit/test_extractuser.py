@@ -3,6 +3,7 @@ command, collecting the unprivileged extractor's output and re-packing its
 tarball. No root: the "extract user" is the current user."""
 
 import gzip
+import errno
 import io
 import os
 import stat
@@ -178,6 +179,59 @@ def test_truncated_data_is_refused():
 
 
 # ---------------------------------------------------------------- workspace
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "4097", "", "unlimited"])
+def test_invalid_storage_budget_never_starts_worker(tmp_path, monkeypatch, value):
+    monkeypatch.setenv(eu.ENV_SIZE, value)
+    with pytest.raises(eu.ExtractUserError, match=eu.ENV_SIZE):
+        with eu.bounded_storage(str(tmp_path)):
+            pytest.fail("invalid size accepted")
+    assert not list(tmp_path.iterdir())
+
+
+def test_mount_failure_keeps_host_directory_empty(tmp_path, monkeypatch):
+    def fail(*args):
+        raise eu.ExtractUserError("mount denied")
+
+    monkeypatch.setattr(eu, "_mount_tool", fail)
+    with pytest.raises(eu.ExtractUserError, match="mount denied"):
+        with eu.bounded_storage(str(tmp_path)):
+            pytest.fail("worker started without a bounded filesystem")
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.root
+def test_workspace_has_aggregate_quota_and_releases_it(tmp_path, monkeypatch):
+    monkeypatch.setenv(eu.ENV_SIZE, "1")
+    with eu.bounded_storage(str(tmp_path)) as storage:
+        ws = eu.Workspace.create(storage, ME)
+        with open(os.path.join(ws.out, "first"), "wb") as first:
+            first.write(b"a" * (700 * 1024))
+        with pytest.raises(OSError) as exc, open(os.path.join(ws.tmp, "second"), "wb") as second:
+            second.write(b"b" * (700 * 1024))
+        assert exc.value.errno == errno.ENOSPC
+    assert not list(tmp_path.iterdir())
+    with eu.bounded_storage(str(tmp_path)) as storage:
+        assert not os.listdir(storage)
+
+
+@pytest.mark.root
+def test_storage_recovers_after_parent_exit(tmp_path, monkeypatch):
+    monkeypatch.setenv(eu.ENV_SIZE, "1")
+    pid = os.fork()
+    if pid == 0:
+        try:
+            with eu.bounded_storage(str(tmp_path)) as storage:
+                with open(os.path.join(storage, "partial"), "xb") as f:
+                    f.write(b"unfinished")
+                os._exit(0)  # simulate a parent exiting before the context cleanup
+        finally:
+            os._exit(1)
+    assert os.waitpid(pid, 0)[1] == 0
+    with eu.bounded_storage(str(tmp_path)) as storage:
+        assert os.listdir(storage) == []
+    assert not list(tmp_path.iterdir())
+
 
 def test_workspace_layout_and_cleanup(tmp_path):
     base = str(tmp_path / "base")

@@ -1,5 +1,11 @@
 # FirmAE Güvenlik Değerlendirmesi
 
+## 10 Aralık 2026 — S9 çıkarım alanı kotası
+
+Varsayılan işlem hattı, çıkarım hesabının çalıştığı her koşu için boyutu ve inode sayısı sınırlı bir `tmpfs` bağlar. Çalışan, firmware'i okumadan önce Landlock ile dosya yazmayı çalışma alanı ve `/dev/null` ile sınırlar. Alt süreçler aynı kuralları devralır. Kota veya yazma kısıtlaması kurulamazsa işlem durur. Önceki koşunun bağlama noktası kalmışsa kilidi alan sonraki koşu FirmAE'ye ait geçici dosya sistemini ayırır.
+
+Bu sınır ayrılmış çalışanı kapsar. Geçici dosya sistemi kullanıldığı ölçüde bellek ve varsa takas alanı tüketir. Kalıcı imajlar, emülasyon çıktıları ve bağımsız çıkarıcının doğrudan çağrılması ayrı kaynak sınırları gerektirir. Boyut ve geçiş bilgileri [README'de](README.md), gerçek kota ve kesinti testleri [test raporunda](TEST_REPORT.md) yer alır.
+
 ## 6 Aralık 2026 — S9 veritabanı yetkisi
 
 Ana süreç, çıkarıma hazırladığı dosyanın özetiyle imajı PostgreSQL'de kaydeder. Ayrıcalıksız çalışana imaj kimliği iletilir. Çalışana aktarılan ortamdan PostgreSQL bağlantı bilgileri ve parolalar çıkarıldı. Firmware okunmadan önce yüklenen seccomp filtresi, çalışan ve alt süreçlerindeki TCP ve Unix soketi bağlantılarını engeller. Filtre yüklenemezse çıkarım durur.

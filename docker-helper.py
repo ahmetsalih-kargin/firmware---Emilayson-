@@ -122,7 +122,7 @@ class docker_helper:
     # database settings handed to the container when set on the host: the
     # password, and the port (FIRMAE_DB_PORT; unset = PostgreSQL's 5432). The
     # host side (get_iid below) reads the same variables through scripts/util.py.
-    PASSED_ENV = ("FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT")
+    PASSED_ENV = ("FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT", "FIRMAE_EXTRACT_TMP_MIB")
 
     def get_container_list(self, with_pause=False):
         lines = sp.check_output(["docker", "ps"]).decode().split('\n')[1:-1]

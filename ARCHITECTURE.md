@@ -639,10 +639,10 @@ ve `scratch/IID/tmp` karşılaştırılır; fark sıfır olmalıdır.
 
 ### 12.3 Çıkarım kullanıcısı akışı
 
-1. Pipeline (root) çalışma alanını root tarafında oluşturur (`FIRMAE_EXTRACT_TMP`), genel `flock` alır ve çıkarım kullanıcısının süreçlerini uid-kill ile temizler.
+1. Ana süreç `FIRMAE_EXTRACT_TMP` dizinini kilitler, çıkarım hesabından kalmış süreçleri durdurur ve `worker-fs` altına boyutu ve inode sayısı sınırlı bir `tmpfs` bağlar. Girdi, geçici dosyalar, çalışan günlüğü ve çıktı bu alanı paylaşır.
 2. Çıkarıcı `setpriv --no-new-privs` ve `unshare --pid --fork --kill-child` içinde ayrıcalıksız kullanıcı olarak çalışır.
 3. Çıktı adlarını root belirler; yayın `os.link` ile yapılır (varolanın üzerine yazılmaz); tar, root sahipliğine normalleştirilir.
-4. Sonrasında tekrar uid-kill ve çalışma alanı temizliği.
+4. Ana süreç çalışan hesabına ait süreçleri durdurur ve geçici dosya sistemini ayırır. Çalışanın Landlock kuralları dosya yazma ve kesme işlemlerini çalışma alanı ve `/dev/null` ile sınırlar.
 
 Ana makine kurulumu ve Docker imajı varsayılan `firmae-extract` hesabını oluşturur. Root işlem hattı bu hesabı kullanır. `FIRMAE_EXTRACT_USER` ile çıkarıma ayrılmış başka bir hesap seçilebilir. Ayrıcalıksız çıkarım aygıt düğümlerini, setgid bitlerini ve sembolik bağ zamanlarını etkileyebilir (ölçümler SECURITY.md S9'da). Ana süreç imaj kimliğini veritabanından alır. Çıkarıcı bu kimlikle çevrimdışı çalışır. Seccomp filtresi alt süreçlerin de bağlantı açmasını engeller. Ana süreç yayımlanan dosyanın durumunu ve kernel açıklamasını PostgreSQL'e yazar.
 

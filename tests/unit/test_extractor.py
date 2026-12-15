@@ -132,6 +132,55 @@ def test_binwalk_scan_gets_binwalk_args(ext, tmp_path, monkeypatch):
     assert seen["args"] == (item.item, "--marker", "-C", str(tmp_path))
 
 
+def test_disk_full_aborts_extraction(ext, tmp_path, monkeypatch):
+    import errno
+    item = make_item(ext, tmp_path)
+    item.temp = str(tmp_path)
+    monkeypatch.setattr(ext, "binwalk_args", lambda: [])
+
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "full")
+
+    monkeypatch.setattr(ext.binwalk, "scan", full)
+    with pytest.raises(OSError) as exc:
+        item._extract_in_temp()
+    assert exc.value.errno == errno.ENOSPC
+
+
+@pytest.mark.linux
+def test_worker_and_helpers_write_only_to_workspace(ext, tmp_path):
+    import subprocess
+    pytest.importorskip("seccomp")
+    inside = tmp_path / "workspace"
+    inside.mkdir()
+    outside = tmp_path / "existing"
+    outside.write_bytes(b"original")
+    child = """
+import errno, os, sys
+from pathlib import Path
+inside, outside = map(Path, sys.argv[1:])
+(inside / 'allowed').write_bytes(b'ok')
+for op in (lambda: outside.write_bytes(b'x'), lambda: os.truncate(outside, 1),
+           lambda: (outside.parent / 'new').mkdir()):
+    try:
+        op()
+    except PermissionError as exc:
+        assert exc.errno == errno.EACCES
+    else:
+        raise AssertionError('unexpected write access')
+"""
+    parent = """
+import runpy, subprocess, sys
+worker = runpy.run_path(sys.argv[1])
+worker['restrict_worker_writes'](sys.argv[2])
+subprocess.run([sys.executable, '-c', sys.argv[4], *sys.argv[2:4]], check=True)
+"""
+    subprocess.run(["setpriv", "--no-new-privs", "--", sys.executable, "-c", parent,
+                    ext.__file__, str(inside), str(outside), child], check=True, timeout=15)
+    assert outside.read_bytes() == b"original"
+    assert (inside / "allowed").read_bytes() == b"ok"
+
+
 def make_tree(root):
     """A small rootfs as the unprivileged extractor leaves it: mode 000 file,
     unreadable directory, setuid file, symlinks, a hard link."""

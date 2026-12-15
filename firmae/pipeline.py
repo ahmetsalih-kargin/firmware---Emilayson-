@@ -257,19 +257,16 @@ class Pipeline:
         try:
             self._stop_user_processes(ident, flag, "before")
             try:
-                ws = extractuser.Workspace.create(base, ident)
+                with extractuser.bounded_storage(base) as storage:
+                    ws = extractuser.Workspace.create(storage, ident)
+                    try:
+                        self._extract_in(ws, ident, setpriv, flag, src, brand_args)
+                    finally:
+                        self._stop_user_processes(ident, flag, "after")
             except (extractuser.ExtractUserError, OSError) as e:
                 raise FirmAEError("extract", ExitCode.EXTRACTION, "extractor.py (%s): %s" % (flag, e))
-            try:
-                self._extract_in(ws, ident, setpriv, flag, src, brand_args)
             except util.psycopg2.Error as e:
                 raise FirmAEError("extract", ExitCode.DATABASE, "image database: %s" % e) from e
-            finally:
-                try:
-                    self._stop_user_processes(ident, flag, "after")
-                finally:
-                    for err in ws.cleanup()[:5]:
-                        self.say.error("cannot remove extraction workspace: %s" % err, "extract")
         finally:
             os.close(lock)
 
@@ -305,9 +302,14 @@ class Pipeline:
                                    ["-np", flag, "--done-list", done, fw, ws.out],
                                    pidns=extractuser.pid_namespace_prefix())
         self.say.debug("extract (%s) as %s: %s" % (flag, ident.name, " ".join(argv)))
-        rc, timed_out = run_with_timeout(
-            argv, EXTRACT_TIMEOUT, grace=EXTRACT_GRACE, cwd=ws.tmp, env=env,
-            stdout=subprocess.DEVNULL)
+        # A helper must not inherit a writable host log file outside its quota.
+        worker_log = os.path.join(ws.path, "worker.stderr")
+        with open(worker_log, "xb") as err:
+            rc, timed_out = run_with_timeout(
+                argv, EXTRACT_TIMEOUT, grace=EXTRACT_GRACE, cwd=ws.tmp, env=env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=err)
+        if rc or timed_out:
+            self._show_tail(worker_log)
         if timed_out:
             raise FirmAEError("extract", ExitCode.TIMEOUT,
                               "extractor.py (%s) timed out after %ds" % (flag, EXTRACT_TIMEOUT))

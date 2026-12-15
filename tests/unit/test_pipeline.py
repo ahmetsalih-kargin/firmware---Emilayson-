@@ -528,6 +528,12 @@ def as_user(project, monkeypatch, tmp_path):
     monkeypatch.setenv("UNRELATED_SECRET", "no")
     monkeypatch.setattr(extractuser, "require_root", lambda: None)
     monkeypatch.setattr(extractuser, "find_setpriv", lambda: FAKE_SETPRIV)
+    # Emulate only the kernel mount lifecycle in the rootless pipeline fixture.
+    def mount_tool(name, *args):
+        if name == "umount":
+            for child in os.scandir(args[-1]):
+                shutil.rmtree(child.path)
+    monkeypatch.setattr(extractuser, "_mount_tool", mount_tool)
     calls = []
     events = []
     real = pipeline.run_with_timeout
@@ -601,7 +607,7 @@ def test_extract_user_runs_setpriv_with_a_whitelisted_environment(project, as_us
         inner = call["inner"]
         assert os.path.basename(inner[0]).startswith("python3")
         ws = os.path.dirname(os.path.dirname(inner[1]))
-        assert os.path.dirname(ws) == str(as_user.base)
+        assert os.path.dirname(ws) == str(as_user.base / "worker-fs")
         assert inner[1] == os.path.join(ws, "bin", "extractor.py")
         assert inner[2:4] == ["--image-id", IID]
         assert "-sql" not in inner and flag in inner

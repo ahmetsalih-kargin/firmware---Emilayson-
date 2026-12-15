@@ -1,9 +1,10 @@
 /* Exercise the guest API on ordinary files without mounting a tmpfs. */
 #include <assert.h>
+#include <time.h>
 #define MOUNT_POINT "nvram/"
 #include "../../sources/libnvram/nvram.c"
 
-int main(void) {
+int main(int argc, char **argv) {
     char buf[600];
     char value[301];
     init = 1;
@@ -35,6 +36,23 @@ int main(void) {
     assert(fclose(defaults) == 0);
     for (int i = 0; i < 32; i++) assert(parse_nvram_from_file("defaults"));
     assert(nvram_match("abc", "part=two") && nvram_match("plain", "123"));
+    if (argc == 2) {
+        char *end = NULL;
+        long seconds = strtol(argv[1], &end, 10);
+        assert(*argv[1] && !*end && seconds > 0 && seconds <= 7 * 86400);
+        struct timespec start, now;
+        unsigned long cycles = 0;
+        assert(clock_gettime(CLOCK_MONOTONIC, &start) == 0);
+        do {
+            assert(parse_nvram_from_file("defaults"));
+            assert(nvram_match("plain", "123") && nvram_getall(buf, sizeof(buf)));
+            cycles++;
+            usleep(10000);
+            assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+        } while (now.tv_sec - start.tv_sec < seconds ||
+                 (now.tv_sec - start.tv_sec == seconds && now.tv_nsec < start.tv_nsec));
+        printf("%lu NVRAM cycles\n", cycles);
+    }
     int parsed = 0;
     assert(envram_getf("plain", "%d", &parsed) == 0 && parsed == 123);
     assert(envram_getf("abc", "%d", &parsed) != 0);
@@ -43,6 +61,24 @@ int main(void) {
     assert(!nvram_get_buf("unfinished", buf, sizeof(buf)));
     assert(!nvram_set("group/key", value));
     assert(nvram_clear());
+    /* Span multiple getdents64 batches and check every returned key once. */
+    char keys[4096];
+    unsigned char seen[256] = {0};
+    for (int i = 0; i < 256; i++) {
+        char key[16];
+        snprintf(key, sizeof(key), "entry%03d", i);
+        assert(nvram_set(key, "x") == E_SUCCESS);
+    }
+    assert(nvram_getall(keys, sizeof(keys)) == E_SUCCESS);
+    int count = 0;
+    for (char *p = keys; *p; p += strlen(p) + 1) {
+        int i;
+        assert(strlen(p) == 10 && !strcmp(p + 8, "=x"));
+        assert(sscanf(p, "entry%3d", &i) == 1 && i >= 0 && i < 256 && !seen[i]++);
+        count++;
+    }
+    assert(count == 256 && nvram_clear() == E_SUCCESS);
+    assert(nvram_getall(keys, sizeof(keys)) == E_SUCCESS && !keys[0]);
     int id = sem_get();
     assert(id >= 0 && semctl(id, 0, IPC_RMID) == 0);
     return 0;

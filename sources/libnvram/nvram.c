@@ -1,4 +1,3 @@
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -12,6 +11,7 @@
 #include <sys/mount.h>
 #include <sys/sem.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -202,29 +202,60 @@ int nvram_reset(void) {
     return nvram_set_default();
 }
 
+/* The 32-bit guest libc may use either 32- or 64-bit ino_t for readdir().
+   Linux getdents64 supplies a single record layout on all our targets. */
+struct key_dir {
+    int fd;
+    size_t pos, used;
+    _Alignas(uint64_t) char records[4096];
+};
+
+struct key_dirent64 {
+    uint64_t ino;
+    int64_t offset;
+    unsigned short length;
+    unsigned char type;
+    char name[];
+};
+
+static const char *next_key(struct key_dir *dir) {
+    for (;;) {
+        if (dir->pos == dir->used) {
+            long n;
+            do {
+                n = syscall(SYS_getdents64, dir->fd, dir->records, sizeof(dir->records));
+            } while (n < 0 && errno == EINTR);
+            if (n <= 0) {
+                if (n == 0) errno = 0;
+                return NULL;
+            }
+            dir->pos = 0;
+            dir->used = (size_t)n;
+        }
+        const struct key_dirent64 *entry = (const void *)(dir->records + dir->pos);
+        dir->pos += entry->length;
+        if (strcmp(entry->name, ".") && strcmp(entry->name, "..")) return entry->name;
+    }
+}
+
 int nvram_clear(void) {
     char path[PATH_MAX] = MOUNT_POINT;
-    struct dirent *entry;
+    const char *name;
     int ret = E_SUCCESS;
-    DIR *dir;
 
     PRINT_MSG("%s\n", "Clearing NVRAM...");
 
     int semid = sem_lock();
 
-    if (!(dir = opendir(MOUNT_POINT))) {
+    struct key_dir dir = { .fd = open(MOUNT_POINT, O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+    if (dir.fd < 0) {
         sem_unlock(semid);
         PRINT_MSG("Unable to open directory %s!\n", MOUNT_POINT);
         return E_FAILURE;
     }
 
-    while ((entry = readdir(dir))) {
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) {
-            PRINT_MSG("Skipping %s\n", entry->d_name);
-            continue;
-        }
-
-        strncpy(path + strlen(MOUNT_POINT), entry->d_name, ARRAY_SIZE(path) - ARRAY_SIZE(MOUNT_POINT) - 1);
+    while ((name = next_key(&dir))) {
+        strncpy(path + strlen(MOUNT_POINT), name, ARRAY_SIZE(path) - ARRAY_SIZE(MOUNT_POINT) - 1);
         path[PATH_MAX - 1] = '\0';
 
         PRINT_MSG("%s\n", path);
@@ -235,7 +266,8 @@ int nvram_clear(void) {
         }
     }
 
-    closedir(dir);
+    if (errno) ret = E_FAILURE;
+    close(dir.fd);
     sem_unlock(semid);
     return ret;
 }
@@ -345,8 +377,10 @@ static FILE *open_key(const char *path, int writing) {
     /* The store is a nodev tmpfs. O_NOFOLLOW rejects links; a pipe cannot
        seek. Avoid struct stat here: its layout varies between guest libcs. */
     FILE *f = NULL;
-    if (lseek(fd, 0, SEEK_CUR) >= 0 &&
-        (!writing || ftruncate(fd, 0) == 0))
+    /* Guest libcs use different widths for off_t under the same symbol
+       names. The Linux calls below only take a zero native-word offset. */
+    if (syscall(SYS_lseek, fd, 0L, SEEK_CUR) >= 0 &&
+        (!writing || syscall(SYS_ftruncate, fd, 0L) == 0))
         f = fdopen(fd, writing ? "wb" : "rb");
     if (!f) close(fd);
     return f;
@@ -443,9 +477,8 @@ int nvram_get_int(const char *key) {
 
 int nvram_getall(char *buf, size_t len) {
     char path[PATH_MAX] = MOUNT_POINT;
-    struct dirent *entry;
+    const char *name;
     size_t pos = 0, ret;
-    DIR *dir;
     FILE *f;
 
     if (!buf || !len) {
@@ -455,7 +488,8 @@ int nvram_getall(char *buf, size_t len) {
 
     int semid = sem_lock();
 
-    if (!(dir = opendir(MOUNT_POINT))) {
+    struct key_dir dir = { .fd = open(MOUNT_POINT, O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+    if (dir.fd < 0) {
         sem_unlock(semid);
         PRINT_MSG("Unable to open directory %s!\n", MOUNT_POINT);
         return E_FAILURE;
@@ -464,20 +498,18 @@ int nvram_getall(char *buf, size_t len) {
     buf[0] = '\0';
     int result = E_SUCCESS;
     for (;;) {
-        errno = 0;
-        entry = readdir(dir);
-        if (!entry) {
+        name = next_key(&dir);
+        if (!name) {
             if (errno) result = E_FAILURE;
             break;
         }
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        size_t key_len = strlen(entry->d_name);
-        if (len - pos < key_len + 2 || !key_path(path, entry->d_name) ||
+        size_t key_len = strlen(name);
+        if (len - pos < key_len + 2 || !key_path(path, name) ||
             !(f = open_key(path, 0))) {
             result = E_FAILURE;
             break;
         }
-        memcpy(buf + pos, entry->d_name, key_len);
+        memcpy(buf + pos, name, key_len);
         pos += key_len;
         buf[pos++] = '=';
         ret = fread(buf + pos, 1, len - pos - 1, f);
@@ -488,7 +520,7 @@ int nvram_getall(char *buf, size_t len) {
         if (result == E_FAILURE) break;
     }
     if (pos < len) buf[pos] = '\0';
-    closedir(dir);
+    close(dir.fd);
     sem_unlock(semid);
     return result;
 }

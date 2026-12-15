@@ -16,7 +16,7 @@ For each dedicated worker the pipeline
 
   1. checks the user (exists, is not uid 0; else ExitCode.EXTRACTION, never a
      silent fallback to root) and that we are root (setpriv needs it);
-  2. creates a per-run workspace W = <base>/run-<random> (base:
+  2. creates a per-run workspace W = <base>/worker-fs/run-<random> (base:
      FIRMAE_EXTRACT_TMP, default /var/tmp/firmae-extract; owned by root, not
      group/other writable, never a symlink):
         W        root:<gid> 0750   (the user can neither rename nor add entries)
@@ -46,11 +46,13 @@ For each dedicated worker the pipeline
      images/<name> is never replaced; mode 0644, root-owned);
   5. kills the user's processes and removes W (also on failure, timeout, Ctrl-C).
 
-The worker controls the content it extracts and can fill its temporary storage.
+The host stages each run on a size- and inode-limited tmpfs under the locked
+base. The worker restricts filesystem writes before reading firmware.
 Use a dedicated account because cleanup stops processes owned by that UID.
 """
 
 import collections
+from contextlib import contextmanager
 import fcntl
 import gzip
 import os
@@ -68,6 +70,8 @@ from . import hwprofile
 ENV_USER = "FIRMAE_EXTRACT_USER"
 ENV_BASE = "FIRMAE_EXTRACT_TMP"
 DEFAULT_BASE = "/var/tmp/firmae-extract"
+ENV_SIZE = "FIRMAE_EXTRACT_TMP_MIB"
+DEFAULT_SIZE_MIB = 1024
 
 # setpriv is searched only here, never in root's PATH
 SAFE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -279,6 +283,51 @@ def _open_base(base):
                                "to use it (remove it or set %s)" % (base, os.geteuid(), ENV_BASE))
     os.fchmod(fd, 0o711)            # the extract user must be able to traverse it
     return fd
+
+
+def _mount_tool(name, *args):
+    tool = shutil.which(name, path=SAFE_PATH)
+    if not tool:
+        raise ExtractUserError("missing util-linux command: " + name)
+    result = subprocess.run([tool, *args], capture_output=True, text=True, check=False)
+    if result.returncode:
+        raise ExtractUserError("%s: %s" % (name, result.stderr.strip() or "command failed"))
+    return result.stdout.strip()
+
+
+@contextmanager
+def bounded_storage(base):
+    """Called under the base lock after stopping previous workers."""
+    raw = os.environ.get(ENV_SIZE, str(DEFAULT_SIZE_MIB))
+    if not (raw.isascii() and raw.isdigit() and len(raw) <= 4 and 1 <= int(raw) <= 4096):
+        raise ExtractUserError("%s must be between 1 and 4096 MiB" % ENV_SIZE)
+    path = os.path.join(os.path.abspath(base), "worker-fs")
+    source = "firmae-extract-tmp"
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o022:
+            raise ExtractUserError("unsafe extraction mountpoint: " + path)
+        if os.path.ismount(path):
+            # A killed parent can leave its mount behind. Only reclaim our own.
+            info = _mount_tool("findmnt", "-n", "-M", path, "-o", "FSTYPE,SOURCE")
+            if info.split() != ["tmpfs", source]:
+                raise ExtractUserError("unexpected filesystem at " + path)
+            _mount_tool("umount", "--", path)
+        if os.listdir(path):
+            raise ExtractUserError("extraction mountpoint is not empty: " + path)
+    try:
+        mib = int(raw)
+        options = "size=%dm,nr_inodes=%d,mode=0711,nodev,nosuid,noexec" % (mib, min(262144, mib * 256))
+        _mount_tool("mount", "-i", "-t", "tmpfs", "-o", options, source, path)
+        try:
+            yield path
+        finally:
+            _mount_tool("umount", "--", path)
+    finally:
+        if not os.path.ismount(path):
+            os.rmdir(path)
 
 
 class Workspace:
