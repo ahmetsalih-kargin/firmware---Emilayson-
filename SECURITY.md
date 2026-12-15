@@ -4,7 +4,7 @@
 
 Varsayılan işlem hattı, çıkarım hesabının çalıştığı her koşu için boyutu ve inode sayısı sınırlı bir `tmpfs` bağlar. Çalışan, firmware'i okumadan önce Landlock ile dosya yazmayı çalışma alanı ve `/dev/null` ile sınırlar. Alt süreçler aynı kuralları devralır. Kota veya yazma kısıtlaması kurulamazsa işlem durur. Önceki koşunun bağlama noktası kalmışsa kilidi alan sonraki koşu FirmAE'ye ait geçici dosya sistemini ayırır.
 
-Bu sınır ayrılmış çalışanı kapsar. Geçici dosya sistemi kullanıldığı ölçüde bellek ve varsa takas alanı tüketir. Kalıcı imajlar, emülasyon çıktıları ve bağımsız çıkarıcının doğrudan çağrılması ayrı kaynak sınırları gerektirir. Boyut ve geçiş bilgileri [README'de](README.md), gerçek kota ve kesinti testleri [test raporunda](TEST_REPORT.md) yer alır.
+Bu sınır ayrılmış çalışanı kapsar. Geçici dosya sistemi kullanıldığı ölçüde bellek ve varsa takas alanı tüketir. `size` sınırı inode ve dentry slab belleğini kapsamaz. Bu bellek, ayarlanan inode sınırına kadar (`nr_inodes`, varsayılan 1024 MiB için 262144; en çok `min(262144, MiB × 256)`) çekirdek tarafından ayrılır ve takas alanına yazılamaz. Kaba bir tahminle (inode ve dentry için kayıt başına yaklaşık 1 KiB) en kötü durumda 262144 küçük dosya yaklaşık 250–300 MiB ek kilitli çekirdek belleği demektir. Gerçek bellek kullanımı `size` değerini bu kadar aşabilir. Bu rakam ölçüm değil tahmindir. Kalıcı imajlar, emülasyon çıktıları ve bağımsız çıkarıcının doğrudan çağrılması ayrı kaynak sınırları gerektirir. Boyut ve geçiş bilgileri [README'de](README.md), gerçek kota ve kesinti testleri [test raporunda](TEST_REPORT.md) yer alır.
 
 ## 6 Aralık 2026 — S9 veritabanı yetkisi
 

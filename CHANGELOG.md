@@ -8,8 +8,14 @@ All changes are relative to upstream `master` `653565b`. Step numbers refer to
 
 ### 10 Aralık 2026 — Çıkarım kotası ve konuk NVRAM uyumluluğu
 
-- Ayrıcalıksız çıkarım çalışanının geçici dosyaları tek kotayı paylaşır. Büyük firmware'ler için `FIRMAE_EXTRACT_TMP_MIB` ayarlanabilir. Bu sürümün varsayılan çıkarım yolu Landlock ABI 3 ve `tmpfs` bağlama desteği gerektirir.
-- D-Link DIR-860L B1'in OpenWrt kullanıcı alanında NVRAM anahtarı yazma ve listeleme hataları giderildi. Kütüphane dosya konumu, kesme ve dizin kayıtlarını Linux çağrılarıyla işler. Yeni konuk kütüphanelerini kullanmak için ilgili disk imajları yeniden oluşturulmalıdır.
+- Ayrıcalıksız çıkarım çalışanının geçici dosyaları tek kotayı paylaşır. Büyük firmware'ler için `FIRMAE_EXTRACT_TMP_MIB` ayarlanabilir. Bu sürümün varsayılan çıkarım yolu Landlock ABI 3 ve `tmpfs` bağlama desteği gerektirir. Bu, Linux 6.2 veya üzeri bir çekirdek ve `/sys/kernel/security/lsm` listesinde `landlock` girdisi demektir. Ubuntu 22.04 GA (5.15), Debian 12 (6.1) ve eski WSL2 (5.15) çekirdeklerinde root olarak çıkarım `Cannot isolate extraction worker…` hatasıyla reddedilir.
+- D-Link DIR-860L B1'in OpenWrt kullanıcı alanında NVRAM anahtarı yazma ve listeleme hataları giderildi. Kütüphane dosya konumu, kesme ve dizin kayıtlarını Linux çağrılarıyla işler. Yeni konuk kütüphanelerini kullanmak için önce çapraz derleyicilerin kurulu olduğu ortamda `make -C sources/libnvram guest` ile kütüphaneleri yeniden derleyin, ardından ilgili disk imajlarını yeniden oluşturun. `get_binary` (`firmae.config`) varsa `binaries/local/` altındaki yerel derlemeyi indirilen sürüme tercih eder.
+- Davranış değişikliği: çıkarım çalışanının stderr çıktısı artık yalnızca çalışan başarısız olduğunda veya zaman aşımına uğradığında gösterilir. Başarılı koşularda ekrana basılmaz.
+
+### 16 Aralık 2026 — Çıkarım kotası ve NVRAM için düzeltmeler
+
+- Konuk NVRAM kütüphanesinin `nvram_getall` ve `nvram_clear` işlevleri artık yığında yaklaşık 8,2 KiB yerine yaklaşık 1,3 KiB kullanır. Dizin kayıtları 1 KiB'lık tamponla okunur. Anahtar yolu tamponu `PATH_MAX` yerine bağlama noktası ile en uzun anahtar adına (`NAME_MAX`) göre boyutlandırılır. Küçük yığınlı firmware iş parçacıkları için taşma riski azaltıldı. Yeni konuk kütüphaneleri için yukarıdaki yeniden derleme ve imaj adımları geçerlidir.
+- İşlem hattı aşama sürelerini (`scratch/<IID>/time_*`) duvar saati yerine `time.monotonic()` ile ölçer. Saat geriye atladığında (örneğin zaman eşitlemesi) negatif süre yazılabiliyordu.
 
 ### 6 Aralık 2026 — Web GUI erişimi, yüklemeler ve Docker yönetimi
 

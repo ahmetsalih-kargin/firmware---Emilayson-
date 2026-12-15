@@ -119,9 +119,10 @@ class docker_helper:
     # never pasted into a command string (SECURITY.md S6).
     RUN_IN_CONTAINER = 'cd /work/FirmAE && ./run.sh "$1" "$2" "/work/firmwares/$3"'
 
-    # database settings handed to the container when set on the host: the
-    # password, and the port (FIRMAE_DB_PORT; unset = PostgreSQL's 5432). The
-    # host side (get_iid below) reads the same variables through scripts/util.py.
+    # settings handed to the container when set on the host: the database
+    # password, the database port (FIRMAE_DB_PORT; unset = PostgreSQL's 5432)
+    # and the extraction quota (FIRMAE_EXTRACT_TMP_MIB). The host side (get_iid
+    # below) reads the database variables through scripts/util.py.
     PASSED_ENV = ("FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT", "FIRMAE_EXTRACT_TMP_MIB")
 
     def get_container_list(self, with_pause=False):

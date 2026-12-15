@@ -37,6 +37,10 @@
 // https://lkml.org/lkml/2007/3/9/10
 #define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]) + sizeof(typeof(int[1 - 2 * !!__builtin_types_compatible_p(typeof(arr), typeof(&arr[0]))])) * 0)
 
+/* A key path is MOUNT_POINT plus one entry name (at most NAME_MAX bytes) and
+   the terminating NUL, so it never needs a full PATH_MAX buffer on the stack. */
+#define KEY_PATH_SIZE (sizeof(MOUNT_POINT) + NAME_MAX)
+
 #define PRINT_MSG(fmt, ...) do { if (DEBUG) { fprintf(stderr, "%s: "fmt, __FUNCTION__, __VA_ARGS__); } } while (0)
 
 /* Weak symbol definitions for library functions that may not be present */
@@ -207,7 +211,7 @@ int nvram_reset(void) {
 struct key_dir {
     int fd;
     size_t pos, used;
-    _Alignas(uint64_t) char records[4096];
+    _Alignas(uint64_t) char records[1024];
 };
 
 struct key_dirent64 {
@@ -238,8 +242,10 @@ static const char *next_key(struct key_dir *dir) {
     }
 }
 
+static int key_path(char path[KEY_PATH_SIZE], const char *key);
+
 int nvram_clear(void) {
-    char path[PATH_MAX] = MOUNT_POINT;
+    char path[KEY_PATH_SIZE] = MOUNT_POINT;
     const char *name;
     int ret = E_SUCCESS;
 
@@ -255,8 +261,11 @@ int nvram_clear(void) {
     }
 
     while ((name = next_key(&dir))) {
-        strncpy(path + strlen(MOUNT_POINT), name, ARRAY_SIZE(path) - ARRAY_SIZE(MOUNT_POINT) - 1);
-        path[PATH_MAX - 1] = '\0';
+        if (!key_path(path, name)) {
+            PRINT_MSG("Skipping unusable entry %s!\n", name);
+            ret = E_FAILURE;
+            continue;
+        }
 
         PRINT_MSG("%s\n", path);
 
@@ -360,11 +369,11 @@ char *nvram_default_get(const char *key, const char *val) {
 }
 
 /* Each key names one entry immediately underneath MOUNT_POINT. */
-static int key_path(char path[PATH_MAX], const char *key) {
+static int key_path(char path[KEY_PATH_SIZE], const char *key) {
     if (!key || !*key || strchr(key, '/') || !strcmp(key, ".") || !strcmp(key, ".."))
         return 0;
     size_t n = strlen(key);
-    if (n > NAME_MAX || n > PATH_MAX - sizeof(MOUNT_POINT)) return 0;
+    if (n > NAME_MAX) return 0;
     memcpy(path, MOUNT_POINT, sizeof(MOUNT_POINT) - 1);
     memcpy(path + sizeof(MOUNT_POINT) - 1, key, n + 1);
     return 1;
@@ -387,7 +396,7 @@ static FILE *open_key(const char *path, int writing) {
 }
 
 int nvram_get_buf(const char *key, char *buf, size_t sz) {
-    char path[PATH_MAX] = MOUNT_POINT;
+    char path[KEY_PATH_SIZE] = MOUNT_POINT;
     FILE *f;
     if (!is_load_env) firmae_load_env();
 
@@ -440,7 +449,7 @@ int nvram_get_buf(const char *key, char *buf, size_t sz) {
 }
 
 int nvram_get_int(const char *key) {
-    char path[PATH_MAX] = MOUNT_POINT;
+    char path[KEY_PATH_SIZE] = MOUNT_POINT;
     FILE *f;
     int ret;
 
@@ -476,7 +485,7 @@ int nvram_get_int(const char *key) {
 }
 
 int nvram_getall(char *buf, size_t len) {
-    char path[PATH_MAX] = MOUNT_POINT;
+    char path[KEY_PATH_SIZE] = MOUNT_POINT;
     const char *name;
     size_t pos = 0, ret;
     FILE *f;
@@ -526,7 +535,7 @@ int nvram_getall(char *buf, size_t len) {
 }
 
 int nvram_set(const char *key, const char *val) {
-    char path[PATH_MAX] = MOUNT_POINT;
+    char path[KEY_PATH_SIZE] = MOUNT_POINT;
     FILE *f;
 
     if (!key || !val) {
@@ -559,7 +568,7 @@ int nvram_set(const char *key, const char *val) {
 }
 
 int nvram_set_int(const char *key, const int val) {
-    char path[PATH_MAX] = MOUNT_POINT;
+    char path[KEY_PATH_SIZE] = MOUNT_POINT;
     FILE *f;
 
     if (!key) {
@@ -712,7 +721,7 @@ static int nvram_set_default_table(const char *tbl[]) {
 }
 
 int nvram_unset(const char *key) {
-    char path[PATH_MAX] = MOUNT_POINT;
+    char path[KEY_PATH_SIZE] = MOUNT_POINT;
 
     if (!key) {
         PRINT_MSG("%s\n", "NULL key!");

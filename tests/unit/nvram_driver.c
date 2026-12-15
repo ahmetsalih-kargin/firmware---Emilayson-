@@ -79,6 +79,16 @@ int main(int argc, char **argv) {
     }
     assert(count == 256 && nvram_clear() == E_SUCCESS);
     assert(nvram_getall(keys, sizeof(keys)) == E_SUCCESS && !keys[0]);
+    /* The longest key name still fits the bounded path buffer; one more does not. */
+    char longkey[NAME_MAX + 2];
+    memset(longkey, 'k', NAME_MAX + 1);
+    longkey[NAME_MAX + 1] = 0;
+    assert(!nvram_set(longkey, "v"));
+    longkey[NAME_MAX] = 0;
+    assert(nvram_set(longkey, "v") == E_SUCCESS);
+    assert(nvram_getall(keys, sizeof(keys)) == E_SUCCESS && strlen(keys) == NAME_MAX + 2);
+    assert(nvram_clear() == E_SUCCESS);
+    assert(nvram_getall(keys, sizeof(keys)) == E_SUCCESS && !keys[0]);
     int id = sem_get();
     assert(id >= 0 && semctl(id, 0, IPC_RMID) == 0);
     return 0;

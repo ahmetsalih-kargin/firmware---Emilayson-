@@ -561,7 +561,7 @@ class Pipeline:
         # Before the first stage that writes: a run that cannot get this lock
         # touches nothing (BUSY, no extractor, no release_emulation).
         self._acquire_firmware_lock(infile, digest)
-        t_start = time.time()
+        t_start = time.monotonic()
         self._extract("-nk", infile, brand_args)
 
         rc, iid = self._capture(["./scripts/util.py", "get_iid", infile, cfg.PSQL_IP])
@@ -611,10 +611,10 @@ class Pipeline:
             raise FirmAEError("extract", ExitCode.EXTRACTION,
                               "Extracting root filesystem failed!", result_text="extraction fail")
         say.info("Extract done!!!", "extract")
-        st.write_time("extract", time.time() - t_start)
+        st.write_time("extract", time.monotonic() - t_start)
 
         # -------- architecture
-        t_start = time.time()
+        t_start = time.monotonic()
         rc, arch = self._capture(["./scripts/getArch.py", tarball, cfg.PSQL_IP])
         st.write("architecture", arch)
         if rc != 0 and arch:
@@ -638,23 +638,23 @@ class Pipeline:
         say.ok("Start emulation!!!", "emulate")
         say.plain("\n[IID] %s\n[%sMODE%s] %s" % (iid, "\033[33m" if say.color else "",
                                                  "\033[0m" if say.color else "", self.option))
-        st.write_time("arch", time.time() - t_start)
+        st.write_time("arch", time.monotonic() - t_start)
 
         # -------- QEMU image + network inference
         if not st.flag("web"):
             self._hwprofile_static(tarball)         # informational; before the image is built
-            t = time.time()
+            t = time.monotonic()
             self._step("tar2db", ["python3", "-u", "./scripts/tar2db.py", "-i", iid, "-f",
                                   "./images/%s.tar.gz" % iid, "-h", cfg.PSQL_IP],
                        "tar2db.log", ExitCode.IMAGE, timeout=stage_timeout("tar2db", TAR2DB_TIMEOUT))
-            st.write_time("tar", time.time() - t)
+            st.write_time("tar", time.monotonic() - t)
 
-            t = time.time()
+            t = time.monotonic()
             self._step("image", ["./scripts/makeImage.sh", iid, arch, filename],
                        "makeImage.log", ExitCode.IMAGE, timeout=stage_timeout("image", IMAGE_TIMEOUT))
-            st.write_time("image", time.time() - t)
+            st.write_time("image", time.monotonic() - t)
 
-            t = time.time()
+            t = time.monotonic()
             say.info("infer network start!!!", "network")
             self._hw_dyn_pending = True
             self._step("network", ["python3", "-u", "./scripts/makeNetwork.py", "-i", iid, "-q",
@@ -665,7 +665,7 @@ class Pipeline:
                     os.symlink("./run.sh", st.path("run_%s.sh" % mode))
                 except FileExistsError:
                     pass
-            st.write_time("network", time.time() - t)
+            st.write_time("network", time.monotonic() - t)
             self._hw_dyn_pending = False
             self._hwprofile_dynamic()              # informational; serial logs of the emulation
         else:
@@ -704,7 +704,7 @@ class Pipeline:
     def _run_mode(self, iid, arch, brand, ip, web, ping):
         """analyze / debug / run / boot: interactive and terminal-bound, kept as
         shell (scripts/run_mode.sh); it runs in our process group so Ctrl-C reaches it."""
-        t = time.time()
+        t = time.monotonic()
         proc = subprocess.Popen(["bash", "scripts/run_mode.sh", self.option, iid, arch, brand, ip,
                                  "true" if web else "false", "true" if ping else "false",
                                  self.cfg.PSQL_IP],
@@ -722,5 +722,5 @@ class Pipeline:
                 proc.wait()
             raise
         if self.option == "analyze":
-            self.state.write_time("analyze", time.time() - t)
+            self.state.write_time("analyze", time.monotonic() - t)
         return rc
