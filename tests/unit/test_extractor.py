@@ -147,10 +147,207 @@ def test_disk_full_aborts_extraction(ext, tmp_path, monkeypatch):
     assert exc.value.errno == errno.ENOSPC
 
 
+# ------------------------- quota'd worker workspace (FIRMAE_EXTRACT_TMP_MIB)
+
+GIB = 262144                    # 4 KiB blocks in the default 1024 MiB workspace; also its inode count
+
+
+def space(bavail=GIB // 2, favail=GIB // 2, blocks=GIB, files=GIB):
+    from types import SimpleNamespace
+    return SimpleNamespace(f_bsize=4096, f_frsize=4096, f_blocks=blocks, f_bfree=bavail, f_bavail=bavail,
+                           f_files=files, f_ffree=favail, f_favail=favail)
+
+
+HEALTHY = space()
+
+
+def worker_item(ext, tmp_path, monkeypatch):
+    """An item of the unprivileged worker (--image-id) whose scan finds nothing."""
+    item = make_item(ext, tmp_path)
+    item.temp = str(tmp_path)
+    item.extractor.image_id = "12"
+    monkeypatch.setattr(ext, "binwalk_args", lambda: [])
+    monkeypatch.setattr(ext.binwalk, "scan", lambda *a, **kw: [])
+    return item
+
+
+def assert_quota_error(exc):
+    import errno
+    assert exc.errno == errno.ENOSPC and "FIRMAE_EXTRACT_TMP_MIB" in str(exc)
+
+
+@pytest.mark.parametrize("free, full", [
+    (HEALTHY, False),
+    (space(bavail=GIB // 100 + 1), False),            # 1 % of the blocks left: still usable
+    (space(bavail=GIB // 100 - 1), True),             # nearly full, not zero (old check: == 0 only)
+    (space(favail=GIB // 100 - 1), True),             # inodes nearly used up
+    (space(bavail=255, blocks=3584, files=3584), True),   # 14 MiB quota: below the 1 MiB floor
+    (space(bavail=300, blocks=3584, files=3584), False),
+    (space(favail=63, blocks=3584, files=3584), True),    # below the 64 inode floor
+    (space(bavail=0, favail=0, blocks=0, files=0), False),  # a filesystem without limits
+])
+def test_nearly_full_workspace_stops_the_worker(ext, tmp_path, monkeypatch, free, full):
+    item = worker_item(ext, tmp_path, monkeypatch)
+    monkeypatch.setattr(ext.os, "statvfs", lambda path: free)
+    if not full:
+        assert item._extract_in_temp() is False
+        return
+    with pytest.raises(OSError) as exc:
+        item._extract_in_temp()
+    assert_quota_error(exc.value)
+
+
+def test_space_is_checked_before_binwalk_frees_the_carved_input(ext, tmp_path, monkeypatch):
+    """An extraction utility fills the quota and fails; binwalk then deletes the
+    carved input (-r), so the workspace looks healthy again after the scan."""
+    from binwalk.modules.extractor import Extractor as utilities
+    item = worker_item(ext, tmp_path, monkeypatch)
+    state = {"free": HEALTHY}
+    monkeypatch.setattr(ext.os, "statvfs", lambda path: state["free"])
+
+    def unsquashfs(self, cmd, fname, codes=None):
+        state["free"] = space(bavail=0)
+        return False, cmd
+    monkeypatch.setattr(utilities, "execute", unsquashfs)
+
+    def scan(*args, **kw):
+        try:
+            utilities.execute(None, "unsquashfs", "1A0.squashfs")
+        except Exception:
+            pass                                      # binwalk keeps it in module.errors
+        state["free"] = HEALTHY                       # --rm deleted the carved input
+        return []
+    monkeypatch.setattr(ext.binwalk, "scan", scan)
+    with pytest.raises(OSError) as exc:
+        item._extract_in_temp()
+    assert_quota_error(exc.value)
+    assert utilities.execute is unsquashfs            # binwalk is left as it was
+
+
+def wrapped_enospc(keep_context=True):
+    """What binwalk's Extractor._dd raises when the carved file does not fit;
+    without context: only the message is left (e.g. from another process)."""
+    import errno
+    if not keep_context:
+        return Exception("Extractor.dd failed: [Errno 28] %s" % os.strerror(errno.ENOSPC))
+    try:
+        try:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        except OSError:
+            raise Exception("Extractor.dd failed to extract data from 'fw' to '1A0'")
+    except Exception as exc:
+        return exc
+
+
+@pytest.mark.parametrize("how", ["raised", "message-only", "module-error"])
+def test_wrapped_enospc_is_the_quota_error(ext, tmp_path, monkeypatch, how):
+    from types import SimpleNamespace
+    item = worker_item(ext, tmp_path, monkeypatch)
+    monkeypatch.setattr(ext.os, "statvfs", lambda path: HEALTHY)
+    error = wrapped_enospc(keep_context=how != "message-only")
+    if how == "module-error":
+        module = SimpleNamespace(errors=[SimpleNamespace(exception=error)], results=[],
+                                 extractor=SimpleNamespace(directory=None))
+        monkeypatch.setattr(ext.binwalk, "scan", lambda *a, **kw: [module])
+    else:
+        def scan(*a, **kw):
+            raise error
+        monkeypatch.setattr(ext.binwalk, "scan", scan)
+    with pytest.raises(OSError) as exc:
+        item._extract_in_temp()
+    assert_quota_error(exc.value)
+
+
+def test_other_errors_are_still_reported_and_skipped(ext, tmp_path, monkeypatch, capsys):
+    item = worker_item(ext, tmp_path, monkeypatch)
+    monkeypatch.setattr(ext.os, "statvfs", lambda path: HEALTHY)
+
+    def scan(*a, **kw):
+        raise Exception("Extractor.dd failed: [Errno 5] Input/output error")
+    monkeypatch.setattr(ext.binwalk, "scan", scan)
+    assert item._extract_in_temp() is False
+    assert "ERROR:" in capsys.readouterr().out
+
+
+def worker_publisher(ext, tmp_path):
+    item = make_item(ext, tmp_path)
+    item.extractor.image_id = "12"
+    out = tmp_path / "out"
+    out.mkdir()
+    item.output = str(out / "12")
+    return item, out
+
+
+def test_publish_rechecks_the_workspace_before_writing(ext, tmp_path, monkeypatch):
+    item, out = worker_publisher(ext, tmp_path)
+    monkeypatch.setattr(ext.os, "statvfs", lambda path: space(favail=10))
+    written = []
+    with pytest.raises(OSError) as exc:
+        item._publish(".tar.gz", written.append)
+    assert_quota_error(exc.value)
+    assert written == [] and os.listdir(out) == []
+    assert not item._output_exists(item.get_rootfs_path())
+
+
+def test_publish_refuses_an_archive_that_filled_the_workspace(ext, tmp_path, monkeypatch):
+    """tarfile ignores short writes: an archive written into a full workspace
+    can be truncated without an error."""
+    item, out = worker_publisher(ext, tmp_path)
+    state = {"free": HEALTHY}
+    monkeypatch.setattr(ext.os, "statvfs", lambda path: state["free"])
+
+    def archive(base):
+        with open(base + ".tar.gz", "wb") as f:
+            f.write(b"\x1f\x8b truncated")
+        state["free"] = space(bavail=0)
+    with pytest.raises(OSError) as exc:
+        item._publish(".tar.gz", archive)
+    assert_quota_error(exc.value)
+    assert os.listdir(out) == []                      # staging directory removed, nothing published
+    state["free"] = HEALTHY
+    with pytest.raises(OSError):                      # and nothing later in this run either
+        item._publish(".kernel", lambda base: open(base + ".kernel", "wb").close())
+    assert os.listdir(out) == []
+
+
+def test_publish_with_room_left(ext, tmp_path, monkeypatch):
+    item, out = worker_publisher(ext, tmp_path)
+    monkeypatch.setattr(ext.os, "statvfs", lambda path: HEALTHY)
+    item._publish(".kernel", lambda base: open(base + ".kernel", "wb").close())
+    assert os.listdir(out) == ["12.kernel"]
+
+
+def test_main_reports_the_quota_and_fails(ext, tmp_path, monkeypatch, capsys):
+    import errno
+    fw = tmp_path / "fw.bin"
+    fw.write_bytes(b"\x00" * 64)
+
+    class E:
+        def __init__(self, *a):
+            pass
+
+        def extract(self):
+            raise ext.WorkspaceFull(errno.ENOSPC, "full")
+    monkeypatch.setattr(ext, "Extractor", E)
+    monkeypatch.setattr(ext, "restrict_worker_connections", lambda: None)
+    monkeypatch.setattr(ext, "restrict_worker_writes", lambda path: None)
+    monkeypatch.setattr(os, "geteuid", lambda: 999)
+    monkeypatch.setattr(sys, "argv", ["extractor.py", "--image-id", "12", "-np", "-nf",
+                                      str(fw), str(tmp_path / "out")])
+    assert ext.main() == 1
+    assert "FIRMAE_EXTRACT_TMP_MIB" in capsys.readouterr().err
+
+
 @pytest.mark.linux
 def test_worker_and_helpers_write_only_to_workspace(ext, tmp_path):
     import subprocess
     pytest.importorskip("seccomp")
+    try:
+        abi = ext.landlock_abi()                 # the probe restrict_worker_writes uses
+    except OSError as exc:
+        pytest.skip("this kernel has no usable Landlock: %s" % exc)
+    if abi < 3:
+        pytest.skip("this kernel has Landlock ABI %d; the worker needs 3 (truncate)" % abi)
     inside = tmp_path / "workspace"
     inside.mkdir()
     outside = tmp_path / "existing"

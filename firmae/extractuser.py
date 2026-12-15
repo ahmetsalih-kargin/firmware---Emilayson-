@@ -62,6 +62,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tarfile
 import time
 
@@ -323,8 +324,15 @@ def bounded_storage(base):
         _mount_tool("mount", "-i", "-t", "tmpfs", "-o", options, source, path)
         try:
             yield path
-        finally:
-            _mount_tool("umount", "--", path)
+        except BaseException:
+            # Keep the error already on its way (timeout, Ctrl-C, surviving
+            # processes); a mount left busy is reclaimed by the next run.
+            try:
+                _mount_tool("umount", "--", path)
+            except Exception as e:
+                sys.stderr.write("firmae: extraction workspace left mounted: %s\n" % e)
+            raise
+        _mount_tool("umount", "--", path)
     finally:
         if not os.path.ismount(path):
             os.rmdir(path)

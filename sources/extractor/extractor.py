@@ -7,6 +7,7 @@ e.g. 'extractor.py <input> <output>'.
 """
 
 import argparse
+import contextlib
 import errno
 import hashlib
 import multiprocessing
@@ -29,6 +30,78 @@ def binwalk_args():
     return ["--preserve-symlinks", "-e", "-r"]
 
 
+# The worker (--image-id) extracts into a tmpfs limited to FIRMAE_EXTRACT_TMP_MIB
+# (default 1024 MiB, 256 inodes per MiB, at most 262144). A write that hits the
+# limit can leave a truncated file while space is freed again soon after (-r
+# removes the carved input; tools delete temporary files), so "zero blocks
+# left" misses a full workspace. Below 1 % of its blocks or inodes, and at
+# least 1 MiB / 64 inodes on small quotas, it counts as full. On the default
+# workspace that is about 10 MiB / 2621 inodes: a firmware that leaves less
+# has used over 99 % of the quota and needs a larger one anyway.
+FULL_PERCENT = 1
+FULL_MIN_BYTES = 1 << 20
+FULL_MIN_INODES = 64
+QUOTA_ERRNOS = (errno.ENOSPC, errno.EDQUOT)
+QUOTA_TEXTS = tuple(os.strerror(code) for code in QUOTA_ERRNOS)
+QUOTA_HINT = ("the extraction workspace is full (no space or inodes left); raise "
+              "FIRMAE_EXTRACT_TMP_MIB (MiB, default 1024, at most 4096) and run again")
+
+
+class WorkspaceFull(OSError):
+    """Extraction ran out of space or inodes; its output must not be published."""
+
+
+def workspace_full(path):
+    """True when the filesystem of `path` is out of, or nearly out of, blocks or inodes."""
+    st = os.statvfs(path)
+    unit = st.f_frsize or st.f_bsize or 1
+    if st.f_blocks and st.f_bavail < max(st.f_blocks * FULL_PERCENT // 100, -(-FULL_MIN_BYTES // unit)):
+        return True
+    return bool(st.f_files) and st.f_favail < max(st.f_files * FULL_PERCENT // 100, FULL_MIN_INODES)
+
+
+def is_quota_error(exc):
+    """ENOSPC / EDQUOT, also wrapped in another exception: binwalk re-raises an
+    OSError as a plain Exception (the OSError is its __context__), and an error
+    crossing a process boundary keeps only its message."""
+    todo, seen = [exc], set()
+    while todo:
+        exc = todo.pop()
+        if exc is None or id(exc) in seen:
+            continue
+        seen.add(id(exc))
+        if isinstance(exc, OSError) and exc.errno in QUOTA_ERRNOS:
+            return True
+        if any(text in str(exc) for text in QUOTA_TEXTS):
+            return True
+        todo += [exc.__cause__, exc.__context__]
+    return False
+
+
+@contextlib.contextmanager
+def checked_extractors(check):
+    """Call check() after each extraction utility binwalk runs: there a write
+    that hit the quota still shows, before binwalk deletes the carved input."""
+    try:
+        from binwalk.modules.extractor import Extractor as utilities
+    except ImportError:
+        utilities = None
+    run = getattr(utilities, "execute", None)
+    if check is None or run is None:
+        yield
+        return
+
+    def execute(self, *args, **kwargs):
+        result = run(self, *args, **kwargs)
+        check()
+        return result
+    utilities.execute = execute
+    try:
+        yield
+    finally:
+        utilities.execute = run
+
+
 def restrict_worker_connections():
     """Apply to this process and its helpers before opening the firmware."""
     import platform
@@ -41,15 +114,10 @@ def restrict_worker_connections():
     policy.load()
 
 
-def restrict_worker_writes(workspace):
-    """Allow filesystem writes only on the private workspace and /dev/null.
-
-    Linux Landlock ABI 3 covers both writing and truncation. setpriv already
-    set no_new_privs. All subsequently spawned extraction tools inherit this.
-    """
+def _landlock():
+    """syscall(name, *args) for landlock_<name>(2), which glibc does not wrap."""
     import ctypes
     import seccomp
-    import struct
 
     libc = ctypes.CDLL(None, use_errno=True)
     libc.syscall.restype = ctypes.c_long
@@ -63,8 +131,24 @@ def restrict_worker_writes(workspace):
             error = ctypes.get_errno()
             raise OSError(error, "landlock_%s: %s" % (name, os.strerror(error)))
         return result
+    return syscall
 
-    if syscall("create_ruleset", None, 0, 1) < 3:
+
+def landlock_abi():
+    """Landlock ABI version of the running kernel; OSError when Landlock is off."""
+    return _landlock()("create_ruleset", None, 0, 1)     # LANDLOCK_CREATE_RULESET_VERSION
+
+
+def restrict_worker_writes(workspace):
+    """Allow filesystem writes only on the private workspace and /dev/null.
+
+    Linux Landlock ABI 3 covers both writing and truncation. setpriv already
+    set no_new_privs. All subsequently spawned extraction tools inherit this.
+    """
+    import struct
+
+    syscall = _landlock()
+    if landlock_abi() < 3:
         raise RuntimeError("extraction requires Landlock ABI 3 or newer")
     # linux/landlock.h: WRITE_FILE (1), REMOVE_DIR through REFER (4..13),
     # and TRUNCATE (14). Reads and execution keep their normal Unix checks.
@@ -182,6 +266,8 @@ class Extractor(object):
         self.brand = brand
         self.image_id = None
         self.version_file = None
+        # Set once the workspace ran full: nothing may be published afterwards.
+        self.out_of_space = False
 
         # Hostname of SQL server
         self.database = server
@@ -480,10 +566,26 @@ class ExtractionItem(object):
     def _publish(self, suffix, write):
         """Publish only completed output. A partial file must not satisfy a retry."""
         dest = self.output + suffix
+        self._check_workspace(os.path.dirname(dest))
         with tempfile.TemporaryDirectory(dir=os.path.dirname(dest)) as stage:
             base = os.path.join(stage, "image")
             write(base)
+            # tarfile's stream writer ignores short writes, so a full workspace
+            # can truncate the archive without an error. Nothing frees space
+            # between the write and this check.
+            self._check_workspace(stage)
             os.replace(base + suffix, dest)
+
+    def _check_workspace(self, path):
+        """Stop, publishing nothing, once the worker's quota'd workspace
+        (--image-id) is (nearly) full or ran full earlier."""
+        if self.extractor.out_of_space or (self.extractor.image_id and workspace_full(path)):
+            self.extractor.out_of_space = True
+            raise self._full_error()
+
+    def _full_error(self):
+        return WorkspaceFull(errno.ENOSPC, QUOTA_HINT if self.extractor.image_id
+                             else os.strerror(errno.ENOSPC))
 
     def _output_exists(self, path):
         return os.path.isfile(path) or os.path.basename(path) in self.extractor.done
@@ -608,12 +710,17 @@ class ExtractionItem(object):
                                   self.extractor.do_kernel,
                                   self.extractor.do_rootfs))
 
-            modules = binwalk.scan(self.item, *binwalk_args(), "-C", self.temp,
-                                   signature=True, quiet=True)
-            if self.extractor.image_id:
-                space = os.statvfs(self.temp)
-                if space.f_bavail == 0 or space.f_favail == 0:
-                    raise OSError(errno.ENOSPC, "extraction workspace is full")
+            check = (lambda: self._check_workspace(self.temp)) if self.extractor.image_id else None
+            with checked_extractors(check):
+                modules = binwalk.scan(self.item, *binwalk_args(), "-C", self.temp,
+                                       signature=True, quiet=True)
+            # binwalk keeps its modules' exceptions (also check() above) in .errors
+            for module in modules:
+                for error in getattr(module, "errors", None) or ():
+                    if is_quota_error(getattr(error, "exception", None)):
+                        self.extractor.out_of_space = True
+                        raise self._full_error() from error.exception
+            self._check_workspace(self.temp)
             for module in modules:
                 directory = module.extractor.directory
                 if directory:
@@ -652,8 +759,11 @@ class ExtractionItem(object):
 
 
         except Exception as exc:
-            if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
-                raise
+            if is_quota_error(exc):
+                self.extractor.out_of_space = True
+                if isinstance(exc, WorkspaceFull):
+                    raise
+                raise self._full_error() from exc
             print ("ERROR: ", self.item)
             traceback.print_exc()
 
@@ -1012,7 +1122,14 @@ def main():
                         arg.brand,  arg.debug, done)
     extract.image_id = arg.image_id
     extract.version_file = arg.version_file
-    extract.extract()
+    try:
+        extract.extract()
+    except Exception as exc:
+        if not is_quota_error(exc):
+            raise
+        print("[-] Extraction stopped: %s" % (QUOTA_HINT if arg.image_id else os.strerror(errno.ENOSPC)),
+              file=sys.stderr)
+        return 1
     return 0
 
 if __name__ == "__main__":

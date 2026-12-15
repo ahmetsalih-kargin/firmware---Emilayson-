@@ -200,6 +200,29 @@ def test_mount_failure_keeps_host_directory_empty(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize("original", [RuntimeError("extractor.py timed out"), KeyboardInterrupt()])
+def test_failed_umount_does_not_hide_the_original_error(tmp_path, monkeypatch, capsys, original):
+    calls = []
+
+    def tool(name, *args):
+        calls.append(name)
+        if name == "umount":
+            raise eu.ExtractUserError("umount: target is busy")
+    monkeypatch.delenv(eu.ENV_SIZE, raising=False)
+    monkeypatch.setattr(eu, "_mount_tool", tool)
+    with pytest.raises(type(original)) as exc:
+        with eu.bounded_storage(str(tmp_path)):
+            raise original
+    assert exc.value is original
+    assert calls == ["mount", "umount"]
+    assert "target is busy" in capsys.readouterr().err
+    # with nothing else in flight the failed umount is the error
+    with pytest.raises(eu.ExtractUserError, match="target is busy"):
+        with eu.bounded_storage(str(tmp_path)):
+            pass
+    assert calls == ["mount", "umount"] * 2
+
+
 @pytest.mark.root
 def test_workspace_has_aggregate_quota_and_releases_it(tmp_path, monkeypatch):
     monkeypatch.setenv(eu.ENV_SIZE, "1")
