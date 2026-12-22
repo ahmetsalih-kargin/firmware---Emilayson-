@@ -31,7 +31,7 @@ DOĞRULANMADI = kod var ama gerçek çalıştırmada denenmedi.
 | 3.2, 3.3 | KISMEN | `-pidfile` **yok**; yerine `firmae.config` `qemu_pids` (`/proc/*/cmdline` + `image.raw` tam yol eşlemesi) ile hedefli sonlandırma; temizlik `trap` ile (`check_emulation.sh`, üretilen `run.sh`) |
 | 3.4 | TAMAM | `add_partition` sınırlı bekleme (birim testli) |
 | 3.5 | KISMEN | `timeout -k 15` yok; yerine `run_with_timeout` (SIGINT, `grace` sonra SIGKILL) |
-| (Faz 3) cgroup, `FIRMAE_MAX_PARALLEL`/slot | YOK | Kaynak sınırı ve global eşzamanlılık sınırı yok |
+| (Faz 3) cgroup, `FIRMAE_MAX_PARALLEL`/slot | VAR | İsteğe bağlı QEMU kapsamları, ortak `scratch/.slots/` kilitleri, Docker yardımcısı başına işçi ve konteyner başına kaynak sınırları |
 | 4.1 | TAMAM | `firmae/config.py`, `errors.py`, `log.py`, `state.py` |
 | 4.2 | TAMAM | `firmae/qemu.py` (`build_initial_argv`, `main`); `run.<arch>.sh` üçü ince sarmalayıcı, çağrı `exec python3 -I <kurulum>/firmae/qemu.py initial <arch> "$@"`; 54 durumluk altın argv + Bash↔Python eşdeğerlik testleri. **Gerçek QEMU ile ölçüldü (2026-11-17, WSL2; A/B/C/G/H, bkz. `TEST_REPORT.md` bölüm H)**: TAP modunda `run.sh` tabanla aynı, Ctrl-C temiz; DHCP modu gerçek firmware ile hâlâ doğrulanmadı |
 | 4.3 | TAMAM (asgari kapsam) | `scripts/makeImage.sh` → `firmae/image.py`; **aynı dış araçlar** (losetup, kpartx, mkfs, mount, tar, chroot) çağrılır; yerel loop/mount/`tarfile` (seçenek B) **yapılmadı**. Host tarafı yazmalar symlink izlemez (`resolve_in_root` + `O_NOFOLLOW`/`O_EXCL`, fd tabanlı). Gerçek emülasyonla ölçüldü (2026-11-17, bkz. `TEST_REPORT.md` "Grup 2") |
@@ -59,7 +59,7 @@ DOĞRULANMADI = kod var ama gerçek çalıştırmada denenmedi.
 | 0 Ölçüm | **kısmen** | 0.4 yanıtsız; `install.sh` koşulmadı |
 | 1 Test iskeleti | **kısmen** | Kapsam: ağ çıkarımı, QEMU komutları, yaşam döngüsü, boru hattı, kilitler, ikinci tur ve Faz 6.1 testleri (**1076 test**; ilk tamamlanışta 181). `tests/integration/` (root gerektiren) **yok** |
 | 2 Güvenlik/işlevsel | ✅ 2.1–2.4, 2.6, 2.8–2.12; **2.5, 2.3, 2.7 kısmen/doğrulanmadı** | 2.10 tamam (5.1'in dinamik portlarıyla birlikte) |
-| 3 Süreç/kaynak | **kısmen** | Plandaki ayrı `proc/resources` paketi yerine `firmae.config` + `scripts/procgroup.py`; `-pidfile` yerine `qemu_pids`. **cgroup sınırları ve `FIRMAE_MAX_PARALLEL`/slot sınırı yok.** Eşzamanlılık kilidi **var** (`scratch/.locks/<md5>.lock` + `scratch/<IID>/.firmae.lock`, çıkış 75); `.locks/*.lock` dosyaları birikir |
+| 3 Süreç/kaynak | **kısmen** | `firmae.config`, `scripts/procgroup.py`, `qemu_pids`, firmware ve IID kilitleri, `firmae/limits.py`, `slots.py`, `lockprune.py` uygulandı. Ayrı `proc/resources` paketi yok. |
 | 4 Python orkestrasyonu | **kısmen** | ✅ 4.1, 4.2 (gerçek QEMU ile TAP modunda ölçüldü, 2026-11-17), 4.3 (asgari: `firmae/image.py`, aynı dış araçlar), 4.4 (asgari: `emulation.conf` + statik `emulate.sh`, Bash üretimi yok), 4.5 (`firmae/check.py`) — üçü de 2026-11-17'de gerçek emülasyonla ölçüldü; 4.6'nın orkestrasyon kısmı ve 4.7'nin kilit/zaman aşımı kısmı. ❌ tam Python başlatıcı ve yerel loop/mount/`tarfile` (4.3/4.4 seçenek B), ❌ `stages/`/`arch.py`/`modes.py`, ❌ metrikler ve `systemd-run` |
 | 5 Ağ izolasyonu | **kısmen** | 5.1 (DHCP `hostfwd` dinamik loopback portları; analiz araçları hâlâ eski varsayımda), 5.2, 5.3 (symlink yok), 5.4 (iptables). **DHCP modu gerçek testsiz**, L2 (ARP) kapsam dışı; TAP adları/güvenlik duvarı etiketi host genelinde tek ad alanı |
 | İkinci sağlamlaştırma turu (2026-11-16, plan dışı) | ✅ | İki tur + bağımsız denetim: `SECURITY.md` S19-S25 (seri logdan komut enjeksiyonu P0 dahil), kilitler, zaman aşımları, sınırlar, `tar2db`/`util`/`extractor`/`docker-helper` hata yönetimi. Commit edilmiş ve push edilmiştir. Ayrıntı: `CHANGELOG.md`, `TEST_REPORT.md` |
@@ -68,7 +68,7 @@ DOĞRULANMADI = kod var ama gerçek çalıştırmada denenmedi.
 
 Üç ana problem: **Problem 1 (peripheral)** ölçüm tarafı (donanım profili, iki firmware ile gerçek koşuda doğrulandı) ve opt-in `libhwmock` (yalnızca watchdog gerçek firmware'de doğrulandı); **Problem 2 (monolitik Bash)** kısmen
 (orkestrasyon taşındı, aşama script'leri taşınmadı); **Problem 3 (kaynak/zombi)** büyük ölçüde çözüldü
-(ölçüldü; ikinci turda IID/firmware kilidi eklendi), kaynak (cgroup) sınırları ve metrikler eksik.
+(IID ve firmware kilitleri, isteğe bağlı cgroup ve eşzamanlılık sınırları eklendi). Metrikler eksik.
 
 ## Takip gerekir: DHCP/user-net modunda hâlâ `127.0.0.1` + sabit port varsayan yerler
 

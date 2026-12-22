@@ -264,6 +264,28 @@ QEMU=`get_qemu ${ARCHEND}`
 QEMU_MACHINE=`get_qemu_machine ${ARCHEND}`
 QEMU_ROOTFS=`get_qemu_disk ${ARCHEND}`
 
+# Opt-in cgroup v2 limits (FIRMAE_QEMU_MEM_MAX, FIRMAE_QEMU_CPU_QUOTA,
+# FIRMAE_QEMU_TASKS_MAX; firmae/limits.py): QEMU is started through
+# `systemd-run --scope ... --`, which puts its own PID into a new scope and then
+# execs QEMU -- same PID ($!), process group and parent. limits.py validates
+# the values, checks that systemd really enforces them and prints the prefix,
+# one word per line. Any failure stops here, before anything is touched: never
+# run unlimited when limits were asked for. None of the variables set (or all
+# empty): nothing is run and the QEMU command line is exactly what it was.
+LIMIT_PREFIX=()
+if [ -n "${FIRMAE_QEMU_MEM_MAX:-}${FIRMAE_QEMU_CPU_QUOTA:-}${FIRMAE_QEMU_TASKS_MAX:-}" ]; then
+    if ! LIMIT_WORDS=$(python3 -I "${FIRMAE_DIR}/firmae/limits.py" prefix final "${IID}"); then
+        echo "Error: QEMU resource limits (FIRMAE_QEMU_*) invalid or unavailable; not starting the emulation" >&2
+        exit 1
+    fi
+    mapfile -t LIMIT_PREFIX <<< "${LIMIT_WORDS}"
+    if [ ${#LIMIT_PREFIX[@]} -lt 3 ] || [ "${LIMIT_PREFIX[0]}" != systemd-run ] ||
+       [ "${LIMIT_PREFIX[${#LIMIT_PREFIX[@]}-1]}" != -- ]; then
+        echo "Error: unexpected output of firmae/limits.py; not starting the emulation" >&2
+        exit 1
+    fi
+fi
+
 # Clean up on every exit path -- normal end, error (set -e), Ctrl-C, SIGTERM:
 # stop QEMU, release the image's mount and loop device, and remove the network
 # interfaces, even if start_net failed half-way.
@@ -437,7 +459,9 @@ done
 
 # QEMU runs in the background and we `wait` for it: bash does not run traps
 # while a foreground command is running, so Ctrl-C/SIGTERM reach cleanup()
-# immediately. Its exit status does not matter (was: `| true`).
+# immediately. Its exit status does not matter (was: `| true`). LIMIT_PREFIX
+# (empty unless FIRMAE_QEMU_* is set) execs QEMU in the same process, so
+# QEMU_PID is QEMU's PID either way; without it the two old lines run unchanged.
 echo -n "Starting emulation of firmware... "
 QEMU_ARGS=(${QEMU_BOOT[@]+"${QEMU_BOOT[@]}"} -m 1024 -M "${QEMU_MACHINE}" -kernel "${KERNEL}"
     "${QEMU_DISK[@]}" -append "root=${QEMU_ROOTFS} console=ttyS0 nandsim.parts=64,64,64,64,64,64,64,64,64,64 ${QEMU_INIT} rw debug ignore_loglevel print-fatal-signals=1 FIRMAE_NET=${FIRMAE_NET} FIRMAE_NVRAM=${FIRMAE_NVRAM} FIRMAE_KERNEL=${FIRMAE_KERNEL} FIRMAE_ETC=${FIRMAE_ETC} ${QEMU_DEBUG}"
@@ -446,7 +470,11 @@ QEMU_ARGS=(${QEMU_BOOT[@]+"${QEMU_BOOT[@]}"} -m 1024 -M "${QEMU_MACHINE}" -kerne
     -monitor "unix:${WORK_DIR}/run/monitor.sock,server,nowait"
     -display none
     "${QEMU_NETWORK[@]}")
-if [ "${EMU_ARCH}" = arm ]; then
+if [ ${#LIMIT_PREFIX[@]} -gt 0 ] && [ "${EMU_ARCH}" = arm ]; then
+    QEMU_AUDIO_DRV=none ${LIMIT_PREFIX[@]+"${LIMIT_PREFIX[@]}"} "${QEMU}" "${QEMU_ARGS[@]}" &
+elif [ ${#LIMIT_PREFIX[@]} -gt 0 ]; then
+    ${LIMIT_PREFIX[@]+"${LIMIT_PREFIX[@]}"} "${QEMU}" "${QEMU_ARGS[@]}" &
+elif [ "${EMU_ARCH}" = arm ]; then
     QEMU_AUDIO_DRV=none "${QEMU}" "${QEMU_ARGS[@]}" &
 else
     "${QEMU}" "${QEMU_ARGS[@]}" &

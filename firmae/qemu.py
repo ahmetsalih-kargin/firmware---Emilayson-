@@ -10,6 +10,10 @@ the caller's SIGINT/SIGKILL reach it directly and nothing is left in between).
 
 The machine / disk / kernel / binary helpers are separate functions: the final
 emulation template (scripts/makeNetwork.py) will reuse them.
+
+With FIRMAE_QEMU_MEM_MAX / _CPU_QUOTA / _TASKS_MAX set (firmae/limits.py) the
+argv starts with `systemd-run --scope ... --`, which execs QEMU in its own
+process in turn (same PID and process group). Unset: argv unchanged.
 """
 
 import errno
@@ -30,6 +34,7 @@ if not __package__:
     sys.path.append(os.path.dirname(_HERE))
 
 from firmae import config  # noqa: E402
+from firmae import limits  # noqa: E402
 from firmae.errors import FirmAEError  # noqa: E402
 
 # keep in sync with check_arch() / get_qemu*() / get_kernel() in firmae.config
@@ -205,9 +210,13 @@ def _exec(argv, env):
 
 
 def run_initial(arch, iid, qemu_init, root, environ=None, execute=_exec):
-    """What run.<arch>.sh did. `execute` is replaceable for tests."""
+    """What run.<arch>.sh did. `execute` is replaceable for tests. Requested
+    QEMU limits (firmae/limits.py) wrap the argv in `systemd-run --scope`; an
+    invalid value or one this host cannot enforce stops here, before anything
+    is touched, including when a run.<arch>.sh wrapper is called directly."""
     check_arch(arch)
     check_iid(iid)
+    environ = os.environ if environ is None else environ
     try:
         cfg = config.load(root)
     except FirmAEError as e:
@@ -217,10 +226,17 @@ def run_initial(arch, iid, qemu_init, root, environ=None, execute=_exec):
                               firmae_kernel=cfg.FIRMAE_KERNEL, firmae_etc=cfg.FIRMAE_ETC,
                               binary_dir=binary_dir_of(cfg.FIRMAE_DIR), scratch_dir=cfg.SCRATCH_DIR)
     try:
+        argv = limits.wrap(argv, "initial", iid, environ)
+        # Direct wrapper calls bypass the CLI's preflight. systemd-run can
+        # succeed even when a controller is not delegated to the scope.
+        limits.check_environment(environ)
+    except limits.LimitsError as e:
+        raise QemuError("Error: %s" % e.message, int(e.code))
+    try:
         prepare_workdir(cfg.scratch(iid))
     except OSError as e:
         raise QemuError("%s: %s" % (e.filename, e.strerror))
-    return execute(argv, initial_env(arch, os.environ if environ is None else environ))
+    return execute(argv, initial_env(arch, environ))
 
 
 def package_root():

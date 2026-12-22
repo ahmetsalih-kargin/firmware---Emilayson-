@@ -5,16 +5,19 @@
 > tarihli `master` (`653565b`) üzerindeki koda dayanır ve `refactor/hardening` dalında
 > değişti (aşağıdaki "Gerçek durum" notları).
 >
-> - **Uygulandı:** `firmae/` paketi yalnızca şu modüllerle: `__main__.py`, `config.py`,
+> - **Uygulandı:** `firmae/` paketinde `__main__.py`, `config.py`,
 >   `errors.py`, `log.py`, `pipeline.py`, `state.py` (aşama orkestrasyonu, çıkış kodları,
 >   loglama, `scratch/<IID>/*` dosyalarına erişim); `run.sh` ince sarmalayıcıdır;
 >   `scripts/procgroup.py` ile süreç grubu sonlandırma; IID ve firmware kilidi (§6);
 >   aşama zaman aşımları; soketler `scratch/<IID>/run/` altında; `restrict=on`, loopback
 >   `hostfwd`; TAP modunda iptables/ip6tables yalıtımı.
+>   İlk QEMU komutunu `qemu.py` kurar. `limits.py` isteğe bağlı cgroup v2
+>   sınırlarını denetler. `slots.py` eşzamanlı iş sayısını sınırlar ve
+>   `lockprune.py` boşta kalan firmware kilitlerini temizler.
 > - **Hâlâ öneri (uygulanmadı):** `proc.py`, `resources.py` (ResourceStack + journal),
->   `signals.py`, `storage.py`, `qemu.py`, `network.py`, `metrics.py`, `hwprofile.py`,
->   `stages/*`; `QemuSpec` tek QEMU oluşturucu; `-pidfile`; `FIRMAE_MAX_PARALLEL` / slot
->   kilitleri; `systemd-run` kaynak sınırları; `ip netns` yalıtımı; peripheral emülasyonu
+>   `signals.py`, `storage.py`, `network.py`, `metrics.py`, `hwprofile.py`,
+>   `stages/*`, tek QEMU oluşturucu olarak `QemuSpec`, `-pidfile`,
+>   `ip netns` yalıtımı, peripheral emülasyonu
 >   (§9); `tests/integration/`. Faz 4.3–4.5 asgari kapsamda uygulandı: `firmae/image.py`
 >   (makeImage host tarafı), `firmae/check.py` + `procutil.py` + `hostfwd.py`
 >   (emülasyon denetimi), `scratch/<IID>/emulation.conf` + statik `scripts/emulate.sh`
@@ -213,13 +216,17 @@ tutulur; böylece PID yeniden kullanılmışsa yanlış süreç öldürülmez.
 > `scratch/.locks/<firmware md5>.lock` ilk çıkarımdan ÖNCE (IID henüz bilinmiyor) ve
 > `scratch/<IID>/.firmae.lock` IID bilindikten sonra. Alınamazsa çıkış kodu 75 (`BUSY`) ve hiçbir şeye dokunulmaz;
 > kilitler alındıktan sonra o IID'nin eski kaynakları bir kez temizlenir. `scratch/IID/run/lock` ve
-> `scratch/.slots/` **yoktur**; `FIRMAE_MAX_PARALLEL`/slot sınırı **uygulanmadı**; `.locks/*.lock` dosyaları birikir.
+> `FIRMAE_MAX_PARALLEL` etkinse aynı `scratch/.slots/` dizinini ve aynı sınırı kullanan
+> işlemler ortak kapasiteyi paylaşır. `prune-locks` boşta kalan firmware kilitlerini
+> temizler. Kilit alan süreç, temizliğin dosyayı değiştirmediğini doğrular.
 > Yer tutucu NIC soketleri loopback'te IID'ye göre ayrılır (`20000 + 4*(IID % 10000) + n`); DHCP/user-net modunda `hostfwd` host portları artık dinamiktir (aşağıdaki "Durum" paragrafı ve §8).
 
-(Öneri, uygulanmadı) **Eşzamanlılık:** her IID için `scratch/IID/run/lock` (`fcntl.flock`) → aynı firmware iki kez
-paralel çalışamaz. Global eşzamanlılık sınırı `FIRMAE_MAX_PARALLEL` (varsayılan: CPU/2) ile
-`scratch/.slots/` kilitleri üzerinden. Sabit portlar (2000-2003, hostfwd 80/443) kaldırılır
-(bkz. §8). **Durum: kısmen.** Slot/`FIRMAE_MAX_PARALLEL` hâlâ yok. Sabit hostfwd portları kaldırıldı (kod + birim test; gerçek DHCP koşusu yok): host portları `127.0.0.1`'de 10000-19999 aralığından, IID başına 40'lık bloktan (`hostfwdBlock(IID)` * 40'tan başlayarak, IID'nin tamamı kullanılır: 250'nin katı kadar farklı IID aynı bloğa düşmez; blok 80, 443 ve en çok 32 ek port için yeter), her biri bind edilerek boşluğu sınanarak seçilir (`makeNetwork.py` `chooseHostPorts`). Eşleme `scratch/<IID>/hostfwd` dosyasına, satır başına `<tcp|udp> <guest portu> <host portu>` biçiminde, symlink izlenmeden yazılır; `check_emulation.sh` onu katı doğrular. Yer tutucu NIC soketleri 20000-59999 aralığındadır, hostfwd aralığıyla çakışmaz. Boşluk sınaması ile QEMU'nun bind'i arasında yarış (TOCTOU) **kabul edilmiştir**: üretilen `run.sh` TCP portlarını QEMU'dan önce yeniden sınar, port o arada alınmışsa QEMU zaten başlamaz. Çoklu NIC: hostfwd yalnız NIC yerleşimi bittikten sonra gerçekten yerleşmiş, DHCP IP'li tek user NIC'e verilir (`qemuNetworkConfigAndHostfwd`; aynı host portu iki kez iletilemez). `scratch/<IID>/hostfwd` o kurallardan değil, üretilen `run.sh`'nin `-netdev` satırlarından geri okunarak yazılır (`hostfwdRulesIn`): dosya varsa kurallar QEMU argümanlarında da vardır. Web denetimi (`scripts/hostfwd_check.sh`, `check_emulation.sh` ve `run_mode.sh` ortak): her denemeden önce emülasyonun yaşadığı (`qemu_pids`, `run.sh` pid'i, zombi denetimi) ve başarılı yanıttan sonra portun sahibinin bu IID'nin QEMU'su olduğu (`ss -Htlnp`) doğrulanır; `ss` yoksa ya da pid okunamıyorsa güvenli tarafta `web=false` + uyarı. slirp dinleyicisinin `ss -p`'de QEMU pid'iyle göründüğü gerçek QEMU ile **doğrulanmadı**.
+**Kaynak sınırları** varsayılan olarak kapalıdır. İlk ve son QEMU aşamaları, sınır istendiğinde
+`systemd-run --scope` ile bir deneme süreci başlatıp cgroup değerlerini okur. Docker yardımcısı
+konteyner başına Docker sınırlarını ve kendi işçi havuzu için eşzamanlılık sınırını kullanır.
+[Ayarlar ve örnekler](README.md#kaynak-sınırlarını-ayarla)
+
+**Portlar (§8).** Sabit hostfwd portları kaldırıldı (kod + birim test; gerçek DHCP koşusu yok): host portları `127.0.0.1`'de 10000-19999 aralığından, IID başına 40'lık bloktan (`hostfwdBlock(IID)` * 40'tan başlayarak, IID'nin tamamı kullanılır: 250'nin katı kadar farklı IID aynı bloğa düşmez; blok 80, 443 ve en çok 32 ek port için yeter), her biri bind edilerek boşluğu sınanarak seçilir (`makeNetwork.py` `chooseHostPorts`). Eşleme `scratch/<IID>/hostfwd` dosyasına, satır başına `<tcp|udp> <guest portu> <host portu>` biçiminde, symlink izlenmeden yazılır; `check_emulation.sh` onu katı doğrular. Yer tutucu NIC soketleri 20000-59999 aralığındadır, hostfwd aralığıyla çakışmaz. Boşluk sınaması ile QEMU'nun bind'i arasında yarış (TOCTOU) **kabul edilmiştir**: üretilen `run.sh` TCP portlarını QEMU'dan önce yeniden sınar, port o arada alınmışsa QEMU zaten başlamaz. Çoklu NIC: hostfwd yalnız NIC yerleşimi bittikten sonra gerçekten yerleşmiş, DHCP IP'li tek user NIC'e verilir (`qemuNetworkConfigAndHostfwd`; aynı host portu iki kez iletilemez). `scratch/<IID>/hostfwd` o kurallardan değil, üretilen `run.sh`'nin `-netdev` satırlarından geri okunarak yazılır (`hostfwdRulesIn`): dosya varsa kurallar QEMU argümanlarında da vardır. Web denetimi (`scripts/hostfwd_check.sh`, `check_emulation.sh` ve `run_mode.sh` ortak): her denemeden önce emülasyonun yaşadığı (`qemu_pids`, `run.sh` pid'i, zombi denetimi) ve başarılı yanıttan sonra portun sahibinin bu IID'nin QEMU'su olduğu (`ss -Htlnp`) doğrulanır; `ss` yoksa ya da pid okunamıyorsa güvenli tarafta `web=false` + uyarı. slirp dinleyicisinin `ss -p`'de QEMU pid'iyle göründüğü gerçek QEMU ile **doğrulanmadı**.
 
 **Kaynak sınırları:** `systemd-run --scope -p MemoryMax=… -p CPUQuota=…` mevcutsa QEMU
 bunun içinde başlatılır; mevcut değilse sınır **uygulanmadığı loglanır** (sessizce

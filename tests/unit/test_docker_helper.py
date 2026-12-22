@@ -567,3 +567,204 @@ def test_stop_core_still_stops_when_docker_exec_fails(dh, monkeypatch):
     monkeypatch.setattr(mod["sp"], "run", run)
     helper.stop_core("docker0_x")
     assert calls[-1] == ["docker", "stop", "docker0_x"]
+
+
+# ---------------------------------------------------------- FIRMAE_MAX_PARALLEL, docker limits, FIRMAE_QEMU_*
+
+LIMIT_VARS = ("FIRMAE_MAX_PARALLEL", "FIRMAE_DOCKER_MEMORY", "FIRMAE_DOCKER_CPUS",
+              "FIRMAE_DOCKER_PIDS", "FIRMAE_QEMU_MEM_MAX", "FIRMAE_QEMU_CPU_QUOTA",
+              "FIRMAE_QEMU_TASKS_MAX", "FIRMAE_HWMOCK", "FIRMAE_DOCKER_PRIVILEGED",
+              "FIRMAE_DOCKER_APPARMOR", "FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT")
+
+
+@pytest.fixture
+def clean_env(monkeypatch):
+    for name in LIMIT_VARS:
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+@pytest.mark.parametrize("value, expected", [
+    (None, None), ("", None), ("0", None), ("1", 1), ("8", 8), ("1024", 1024), ("0004", 4),
+])
+def test_max_parallel_accepts(dh, value, expected):
+    env = {} if value is None else {"FIRMAE_MAX_PARALLEL": value}
+    assert _mod(dh[0])["max_parallel"](env) == expected
+
+
+@pytest.mark.parametrize("value", ["1025", "-1", "+1", "1.5", "abc", " 2", "2 ", "2\n", "1e2",
+                                   "\u0663", "00000", "99999", "0x10"])
+def test_max_parallel_rejects(dh, value):
+    mod = _mod(dh[0])
+    with pytest.raises(mod["DockerSetupError"], match="FIRMAE_MAX_PARALLEL"):
+        mod["max_parallel"]({"FIRMAE_MAX_PARALLEL": value})
+
+
+@pytest.mark.parametrize("env, expected", [
+    ({}, []),
+    ({"FIRMAE_DOCKER_MEMORY": ""}, []),
+    ({"FIRMAE_DOCKER_MEMORY": "2g"}, ["--memory", "2g", "--memory-swap", "2g"]),
+    ({"FIRMAE_DOCKER_MEMORY": "512M"}, ["--memory", "512M", "--memory-swap", "512M"]),
+    ({"FIRMAE_DOCKER_MEMORY": "1048576"}, ["--memory", "1048576", "--memory-swap", "1048576"]),
+    ({"FIRMAE_DOCKER_MEMORY": "9999999999k"}, ["--memory", "9999999999k", "--memory-swap", "9999999999k"]),
+    ({"FIRMAE_DOCKER_CPUS": "2"}, ["--cpus", "2"]),
+    ({"FIRMAE_DOCKER_CPUS": "1.5"}, ["--cpus", "1.5"]),
+    ({"FIRMAE_DOCKER_CPUS": "0.25"}, ["--cpus", "0.25"]),
+    ({"FIRMAE_DOCKER_CPUS": "999.99"}, ["--cpus", "999.99"]),
+    ({"FIRMAE_DOCKER_PIDS": "512"}, ["--pids-limit", "512"]),
+    ({"FIRMAE_DOCKER_PIDS": "999999"}, ["--pids-limit", "999999"]),
+    ({"FIRMAE_DOCKER_MEMORY": "3g", "FIRMAE_DOCKER_CPUS": "2", "FIRMAE_DOCKER_PIDS": "100"},
+     ["--memory", "3g", "--memory-swap", "3g", "--cpus", "2", "--pids-limit", "100"]),
+])
+def test_docker_limit_args_accepts(dh, env, expected):
+    assert _mod(dh[0])["docker_limit_args"](env) == expected
+
+
+@pytest.mark.parametrize("name, value", [
+    ("FIRMAE_DOCKER_MEMORY", "0"), ("FIRMAE_DOCKER_MEMORY", "01g"), ("FIRMAE_DOCKER_MEMORY", "-1g"),
+    ("FIRMAE_DOCKER_MEMORY", "2gb"), ("FIRMAE_DOCKER_MEMORY", "2t"), ("FIRMAE_DOCKER_MEMORY", "g"),
+    ("FIRMAE_DOCKER_MEMORY", "12345678901"), ("FIRMAE_DOCKER_MEMORY", "2g "),
+    ("FIRMAE_DOCKER_MEMORY", "2g\n"), ("FIRMAE_DOCKER_MEMORY", "1.5g"),
+    ("FIRMAE_DOCKER_MEMORY", "2g --privileged"), ("FIRMAE_DOCKER_MEMORY", "\u0662g"),
+    ("FIRMAE_DOCKER_CPUS", "0"), ("FIRMAE_DOCKER_CPUS", "0.0"), ("FIRMAE_DOCKER_CPUS", "0.00"),
+    ("FIRMAE_DOCKER_CPUS", "1000"), ("FIRMAE_DOCKER_CPUS", "1.234"), ("FIRMAE_DOCKER_CPUS", "-1"),
+    ("FIRMAE_DOCKER_CPUS", ".5"), ("FIRMAE_DOCKER_CPUS", "1."), ("FIRMAE_DOCKER_CPUS", "1e1"),
+    ("FIRMAE_DOCKER_CPUS", "2\n"),
+    ("FIRMAE_DOCKER_PIDS", "0"), ("FIRMAE_DOCKER_PIDS", "1000000"), ("FIRMAE_DOCKER_PIDS", "-1"),
+    ("FIRMAE_DOCKER_PIDS", "05"), ("FIRMAE_DOCKER_PIDS", "5k"), ("FIRMAE_DOCKER_PIDS", "5\n"),
+])
+def test_docker_limit_args_rejects(dh, name, value):
+    mod = _mod(dh[0])
+    with pytest.raises(mod["DockerSetupError"], match=name):
+        mod["docker_limit_args"]({name: value})
+
+
+def test_no_limit_variables_leave_the_run_argv_unchanged(dh, clean_env):
+    """Golden: with everything unset the argv is exactly what it was before."""
+    helper, calls, _ = dh
+    helper.run_core(0, "-d", "auto", "/fw dir/x.bin", "docker0_x")
+    assert calls[0] == ["docker", "run", "-dit", "--rm",
+                        "--label", "org.firmae.managed=true",
+                        "-v", "%s:/work/FirmAE" % helper.firmae_root, "-v", "/fw dir:/work/firmwares",
+                        "--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN",
+                        "--device", "/dev/loop-control", "--device", "/dev/net/tun",
+                        "--device-cgroup-rule", "b 7:* rmw",
+                        "--name", "docker0_x", "fcore"]
+
+
+def test_docker_limits_sit_before_the_container_name(dh, clean_env):
+    helper, calls, _ = dh
+    clean_env.setenv("FIRMAE_DOCKER_MEMORY", "3g")
+    clean_env.setenv("FIRMAE_DOCKER_CPUS", "1.5")
+    clean_env.setenv("FIRMAE_DOCKER_PIDS", "400")
+    helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
+    run = calls[0]
+    assert run[-11:] == ["--memory", "3g", "--memory-swap", "3g", "--cpus", "1.5",
+                         "--pids-limit", "400", "--name", "docker0_x", "fcore"]
+    assert run.index("--pids-limit") < run.index("--name") < run.index("fcore") == len(run) - 1
+    assert run[:4] == ["docker", "run", "-dit", "--rm"] and all(isinstance(a, str) for a in run)
+
+
+def test_docker_limits_also_apply_in_privileged_mode(dh, clean_env):
+    helper, calls, _ = dh
+    clean_env.setenv("FIRMAE_DOCKER_PRIVILEGED", "1")
+    clean_env.setenv("FIRMAE_DOCKER_PIDS", "400")
+    helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
+    assert calls[0][-5:] == ["--pids-limit", "400", "--name", "docker0_x", "fcore"]
+
+
+def test_limit_and_qemu_variables_are_never_passed_into_the_container(dh):
+    helper = dh[0]
+    names = set(type(helper).PASSED_ENV)
+    assert not names & set(LIMIT_VARS[:7])      # MAX_PARALLEL, DOCKER_*, QEMU_*
+    assert not any(n.startswith("FIRMAE_QEMU_") for n in names)
+
+
+def test_invalid_docker_limit_starts_no_container(dh, clean_env):
+    helper, calls, _ = dh
+    mod = _mod(helper)
+    clean_env.setenv("FIRMAE_DOCKER_MEMORY", "lots")
+    with pytest.raises(mod["DockerSetupError"], match="FIRMAE_DOCKER_MEMORY"):
+        helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
+    assert not [c for c in calls if c[:2] == ["docker", "run"]]
+
+
+@pytest.mark.parametrize("mode", ["-ec", "-ea", "-er", "-ed"])
+@pytest.mark.parametrize("name, value", [
+    ("FIRMAE_MAX_PARALLEL", "abc"), ("FIRMAE_MAX_PARALLEL", "1025"),
+    ("FIRMAE_DOCKER_MEMORY", "0"), ("FIRMAE_DOCKER_CPUS", "0"), ("FIRMAE_DOCKER_PIDS", "x"),
+    ("FIRMAE_QEMU_MEM_MAX", "2G"), ("FIRMAE_QEMU_CPU_QUOTA", "100"), ("FIRMAE_QEMU_TASKS_MAX", "50"),
+])
+def test_bad_setting_exits_1_before_any_docker_call(dh, clean_env, mode, name, value):
+    helper, calls, root = dh
+    mod = _mod(helper)
+    clean_env.setenv(name, value)
+    clean_env.chdir(root)
+    argv = ["docker-helper.py", mode] + (["b", "/fw/x.bin"] if mode in ("-ec", "-ea") else ["/fw/x.bin"])
+    clean_env.setattr(mod["sys"], "argv", argv)
+    with pytest.raises(SystemExit) as e:
+        mod["main"]()
+    assert e.value.code == 1
+    assert calls == []
+
+
+def test_qemu_limits_are_refused_with_a_hint(dh):
+    mod = _mod(dh[0])
+    with pytest.raises(mod["DockerSetupError"]) as e:
+        mod["refuse_host_only_limits"]({"FIRMAE_QEMU_MEM_MAX": "2G", "FIRMAE_QEMU_TASKS_MAX": "9"})
+    msg = str(e.value)
+    assert "FIRMAE_QEMU_MEM_MAX" in msg and "FIRMAE_QEMU_TASKS_MAX" in msg
+    assert "host-mode only" in msg and "FIRMAE_DOCKER_MEMORY/CPUS/PIDS" in msg
+    mod["refuse_host_only_limits"]({})
+    mod["refuse_host_only_limits"]({"FIRMAE_QEMU_MEM_MAX": "", "FIRMAE_QEMU_CPU_QUOTA": ""})
+
+
+def _pool_size(dh, clean_env, n_firmwares, cpus, cap):
+    helper, calls, root = dh
+    mod = _mod(helper)
+    lst = root / "fw.list"
+    files = []
+    for i in range(n_firmwares):
+        f = root / ("x%d.bin" % i)
+        f.write_text("x")
+        files.append(f)
+    lst.write_text("".join("b,%s\n" % f for f in files))
+    sizes = []
+
+    class Pool:
+        def __init__(self, n):
+            sizes.append(n)
+
+        def apply_async(self, fn, args):
+            class R:
+                def get(self):
+                    return True
+            return R()
+
+        def close(self):
+            pass
+
+        def join(self):
+            pass
+    clean_env.setattr(mod["mp"], "Pool", Pool)
+    clean_env.setattr(mod["mp"], "cpu_count", lambda: cpus)
+    if cap is not None:
+        clean_env.setenv("FIRMAE_MAX_PARALLEL", cap)
+    clean_env.chdir(root)
+    clean_env.setattr(mod["sys"], "argv", ["docker-helper.py", "-ec", "b", str(lst)])
+    mod["main"]()
+    return sizes
+
+
+@pytest.mark.parametrize("n_fw, cpus, cap, expected", [
+    (10, 8, None, 8),      # unset: today's behaviour
+    (10, 8, "", 8),
+    (10, 8, "0", 8),
+    (10, 8, "3", 3),       # cap below both
+    (10, 8, "8", 8),
+    (10, 8, "1024", 8),    # cap above cpus does not raise it
+    (2, 8, "5", 2),        # fewer firmwares than the cap
+    (2, 8, "1", 1),
+])
+def test_pool_size_is_min_of_cpus_firmwares_and_cap(dh, clean_env, n_fw, cpus, cap, expected):
+    assert _pool_size(dh, clean_env, n_fw, cpus, cap) == [expected]

@@ -6,9 +6,14 @@ All Docker CLI invocations use argument lists (shell=False) and strict validatio
 import json
 import shutil
 import subprocess
+import time
 
 from firmae import MANAGED_CONTAINER_LABEL
 from .security import is_valid_container
+
+# The status endpoint also checks the host (up to 5 s for WSL). Keep the
+# combined Docker queries within the remaining HTTP request budget.
+STATUS_TIMEOUT = 4.0
 
 
 def docker_available():
@@ -47,7 +52,8 @@ def get_docker_status():
             "error": "docker CLI not found in PATH",
         }
 
-    rc, out, err = _run_docker(["info", "--format", "{{json .}}"], timeout=10)
+    deadline = time.monotonic() + STATUS_TIMEOUT
+    rc, out, err = _run_docker(["info", "--format", "{{json .}}"], timeout=STATUS_TIMEOUT)
     if rc != 0:
         return {
             "cli_installed": True,
@@ -68,13 +74,21 @@ def get_docker_status():
         pass
 
     # Check fcore image(s)
-    rc_img, out_img, _ = _run_docker(["images", "--format", "{{.Repository}}:{{.Tag}}"], timeout=10)
+    remaining = deadline - time.monotonic()
+    rc_img, out_img, image_error = -1, "", "Docker status timeout"
+    if remaining > 0:
+        rc_img, out_img, image_error = _run_docker(
+            ["images", "--format", "{{.Repository}}:{{.Tag}}"], timeout=remaining)
     images = [line.strip() for line in out_img.splitlines() if line.strip()] if rc_img == 0 else []
     fcore_images = [im for im in images if im.startswith("fcore:")]
     image_ready = len(fcore_images) > 0
     image_name = "fcore:24.04" if "fcore:24.04" in fcore_images else (fcore_images[0] if fcore_images else "fcore:24.04")
 
-    containers = list_containers()
+    remaining = deadline - time.monotonic()
+    containers = list_containers(timeout=remaining) if remaining > 0 else []
+    error = (image_error.strip() or "Docker image query failed") if rc_img else ""
+    if not error and time.monotonic() >= deadline:
+        error = "Docker status timeout"
     return {
         "cli_installed": True,
         "daemon_running": True,
@@ -83,18 +97,18 @@ def get_docker_status():
         "fcore_images": fcore_images,
         "apparmor": apparmor,
         "containers": containers,
-        "error": "",
+        "error": error,
     }
 
 
-def list_containers():
+def list_containers(timeout=10):
     """List containers explicitly labeled for management by FirmAE."""
     if not docker_available():
         return []
     rc, out, _ = _run_docker(
         ["ps", "-a", "--no-trunc", "--filter", "label=" + MANAGED_CONTAINER_LABEL,
          "--format", "{{json .}}"],
-        timeout=10,
+        timeout=timeout,
     )
     if rc != 0:
         return []

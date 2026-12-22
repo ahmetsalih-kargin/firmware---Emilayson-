@@ -7,6 +7,7 @@ import time
 import os
 import signal
 import json
+import re
 import scripts.util as util
 from firmae import MANAGED_CONTAINER_LABEL
 import multiprocessing as mp
@@ -98,6 +99,70 @@ def hwmock_env_args(firmae_root, environ=None):
             raise DockerSetupError("FIRMAE_HWMOCK_CONF=%s is not a regular file" % conf)
         args += ["-e", "FIRMAE_HWMOCK_CONF=%s/%s" % (CONTAINER_ROOT, rel.replace(os.sep, "/"))]
     return args
+
+
+MAX_PARALLEL_LIMIT = 1024
+QEMU_HOST_ONLY = ("FIRMAE_QEMU_MEM_MAX", "FIRMAE_QEMU_CPU_QUOTA", "FIRMAE_QEMU_TASKS_MAX")
+_MEMORY_RE = re.compile(r"[1-9][0-9]{0,9}[kmgKMG]?")
+_CPUS_RE = re.compile(r"[0-9]{1,3}(\.[0-9]{1,2})?")
+_PIDS_RE = re.compile(r"[1-9][0-9]{0,5}")
+
+
+def max_parallel(environ=None):
+    """FIRMAE_MAX_PARALLEL: None (no cap) when unset, "" or "0"; otherwise ASCII
+    digits 1..1024, anything else is an error. Mirrors
+    firmae/slots.py:max_parallel (this script stays standalone, so it is
+    duplicated here; keep the two in step)."""
+    environ = os.environ if environ is None else environ
+    value = environ.get("FIRMAE_MAX_PARALLEL")
+    if value is None or value in ("", "0"):
+        return None
+    if not re.fullmatch(r"[0-9]{1,4}", value) or not 1 <= int(value) <= MAX_PARALLEL_LIMIT:
+        raise DockerSetupError("FIRMAE_MAX_PARALLEL must be a whole number from 1 to %d "
+                               "(or unset/0 for no limit), not %r"
+                               % (MAX_PARALLEL_LIMIT, value[:40]))
+    return int(value)
+
+
+def docker_limit_args(environ=None):
+    """Optional `docker run` resource limits (all unset -> []):
+    FIRMAE_DOCKER_MEMORY -> --memory (and --memory-swap with the same value, so
+    swap cannot be used to get around it), FIRMAE_DOCKER_CPUS -> --cpus,
+    FIRMAE_DOCKER_PIDS -> --pids-limit. Strictly validated; DockerSetupError."""
+    environ = os.environ if environ is None else environ
+
+    def get(name, regex, what):
+        value = environ.get(name)
+        if value is None or value == "":
+            return None
+        if not regex.fullmatch(value):
+            raise DockerSetupError("%s must be %s, not %r" % (name, what, value[:40]))
+        return value
+
+    args = []
+    memory = get("FIRMAE_DOCKER_MEMORY", _MEMORY_RE, "a size such as 2g, 512m or 1048576")
+    if memory:
+        args += ["--memory", memory, "--memory-swap", memory]
+    cpus = get("FIRMAE_DOCKER_CPUS", _CPUS_RE, "a number greater than 0 such as 2 or 1.5")
+    if cpus:
+        if float(cpus) <= 0:
+            raise DockerSetupError("FIRMAE_DOCKER_CPUS must be greater than 0, not %r" % cpus)
+        args += ["--cpus", cpus]
+    pids = get("FIRMAE_DOCKER_PIDS", _PIDS_RE, "a whole number from 1 to 999999")
+    if pids:
+        args += ["--pids-limit", pids]
+    return args
+
+
+def refuse_host_only_limits(environ=None):
+    """FIRMAE_QEMU_* (cgroup limits via systemd-run) only work in host mode; here
+    they would be silently ignored, so refuse instead."""
+    environ = os.environ if environ is None else environ
+    set_ = [n for n in QEMU_HOST_ONLY if environ.get(n)]
+    if set_:
+        raise DockerSetupError("%s set: FIRMAE_QEMU_* limits are host-mode only and do not "
+                               "apply to containers; use FIRMAE_DOCKER_MEMORY/CPUS/PIDS "
+                               "instead" % ", ".join(set_))
 
 
 class docker_helper:
@@ -201,6 +266,7 @@ class docker_helper:
                                       os.environ.get("FIRMAE_DOCKER_APPARMOR")))
         return (["docker", "run", "-dit", "--rm"] + env_args
                 + ["--label", MANAGED_CONTAINER_LABEL] + flags
+                + docker_limit_args(os.environ)
                 + ["--name", docker_name, "fcore"])
 
     # How long to wait for the extractor to register the image in the database
@@ -447,14 +513,17 @@ def main():
         exit(1)
 
     firmae_root=os.path.abspath('.')
-    dh = docker_helper(firmae_root, remove_image=False)
-
     if sys.argv[1] in ['-ec', '-ea', '-er', '-ed']:
         try:
             hwmock_env_args(firmae_root)      # a bad setting stops here, before any container
+            max_parallel()
+            docker_limit_args()
+            refuse_host_only_limits()
         except DockerSetupError as e:
             logging.error("[-] %s", e)
             exit(1)
+
+    dh = docker_helper(firmae_root, remove_image=False)
 
     if sys.argv[1] in ['-ec', '-ea']:
         if len(sys.argv) < 4:
@@ -495,6 +564,9 @@ def main():
             num_cores = mp.cpu_count()
             if len(firmwares) < num_cores:
                 num_cores = len(firmwares)
+            cap = max_parallel()            # FIRMAE_MAX_PARALLEL (validated above)
+            if cap is not None and cap < num_cores:
+                num_cores = cap
 
             logging.info("[*] Using %d cores ..." % (num_cores))
             t0 = time.time()

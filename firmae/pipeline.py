@@ -23,7 +23,7 @@ import time
 
 from scripts.procgroup import run_with_timeout
 
-from . import extractuser
+from . import extractuser, lockprune, slots
 from .config import VALID_ARCHS
 from .errors import ExitCode, FirmAEError
 from .state import State
@@ -74,6 +74,10 @@ LOCK_NAME = ".firmae.lock"  # in scratch/<IID>/; flock'ed while an image is proc
 # database maps to the image id (util.py get_iid), so two runs that would get
 # the same IID always contend for the same firmware lock.
 FIRMWARE_LOCK_DIR = ".locks"
+# The firmware lock files may be removed by lockprune.py (only while it holds
+# the flock); a run that locked a file that was removed or replaced at that
+# moment starts over this many times before it gives up.
+LOCK_REVALIDATE_TRIES = 5
 HASH_BLOCK = 1 << 20
 
 
@@ -115,6 +119,7 @@ class Pipeline:
         self.state = None
         self._lock_fd = None             # scratch/<IID>/.firmae.lock
         self._fw_lock_fd = None          # scratch/.locks/<md5>.lock
+        self._slot_fd = None             # scratch/.slots/slot-<i>.lock (FIRMAE_MAX_PARALLEL)
         self._hw_ran = False             # the profile was (re)written in this run
         self._hw_static_ok = False       # the static step of this run exited 0
         self._hw_dyn_pending = False     # the network step failed: dynamic step after the release
@@ -126,10 +131,46 @@ class Pipeline:
         """Open `path` (never through a symlink) and flock it without waiting.
         The kernel drops the lock when we die (no stale lock files); the fd is
         not inherited by the stages. Returns the fd; raises BUSY when another
-        process holds it."""
+        process holds it.
+
+        With dir_fd (the firmware lock, whose file lockprune.py may remove
+        while it holds the flock): after our flock the name must still point
+        to the file we locked. If the file was unlinked or replaced in
+        between, our flock guards nothing -- close it and lock the current file."""
+        name = os.path.basename(path) if dir_fd is not None else path
+        for _ in range(LOCK_REVALIDATE_TRIES):
+            fd = Pipeline._flock_once(path, name, what, dir_fd)
+            try:
+                if dir_fd is None or Pipeline._still_linked(fd, path, name, dir_fd):
+                    info = os.fstat(fd)
+                    # Never truncate a special file or a second name for other data.
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                        raise FirmAEError("lock", ExitCode.INTERNAL,
+                                          "unsafe lock file %s" % path)
+                    break
+            except OSError as e:
+                os.close(fd)
+                raise FirmAEError("lock", ExitCode.INTERNAL, "cannot check lock file %s: %s" % (path, e))
+            except BaseException:
+                os.close(fd)
+                raise
+            os.close(fd)
+        else:
+            raise FirmAEError("lock", ExitCode.INTERNAL,
+                              "lock file %s was replaced %d times while it was being locked; giving up"
+                              % (path, LOCK_REVALIDATE_TRIES))
+        try:                     # informational only: who holds it
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, ("%d\n" % os.getpid()).encode(), 0)
+        except OSError:
+            pass
+        return fd
+
+    @staticmethod
+    def _flock_once(path, name, what, dir_fd):
         try:
-            fd = os.open(os.path.basename(path) if dir_fd is not None else path,
-                         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644, dir_fd=dir_fd)
+            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+            fd = os.open(name, flags, 0o644, dir_fd=dir_fd)
         except OSError as e:
             raise FirmAEError("lock", ExitCode.INTERNAL, "cannot open lock file %s: %s" % (path, e))
         try:
@@ -147,12 +188,18 @@ class Pipeline:
                                   "(lock %s); skipping this firmware" %
                                   (what, " (pid %s)" % holder if holder.isdigit() else "", path))
             raise FirmAEError("lock", ExitCode.INTERNAL, "cannot lock %s: %s" % (path, e))
-        try:                     # informational only: who holds it
-            os.ftruncate(fd, 0)
-            os.pwrite(fd, ("%d\n" % os.getpid()).encode(), 0)
-        except OSError:
-            pass
         return fd
+
+    @staticmethod
+    def _still_linked(fd, path, name, dir_fd):
+        """True if `name` in dir_fd is still the file `fd` is open on (lstat:
+        a symlink put in its place is a different file)."""
+        try:
+            mine = os.fstat(fd)
+            current = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return (mine.st_dev, mine.st_ino) == (current.st_dev, current.st_ino)
 
     def _acquire_firmware_lock(self, infile, digest):
         """flock scratch/.locks/<md5>.lock before the first stage: a second run
@@ -160,6 +207,7 @@ class Pipeline:
         images/<IID>.tar.gz while the first run uses it)."""
         locks = os.path.join(self.cfg.SCRATCH_DIR, FIRMWARE_LOCK_DIR)
         path = os.path.join(locks, digest + ".lock")
+        self._prune_locks(locks)
         try:
             os.makedirs(locks, mode=0o755, exist_ok=True)
             # O_NOFOLLOW on the directory too: a symlinked .locks must not make
@@ -172,6 +220,63 @@ class Pipeline:
         finally:
             os.close(dfd)
 
+    def _prune_locks(self, locks):
+        """FIRMAE_LOCK_PRUNE_DAYS=N (opt-in; unset: never): remove the firmware
+        lock files nobody holds that were last used N days ago or earlier
+        (firmae/lockprune.py). Housekeeping only: a failure is logged, the run goes on."""
+        try:
+            days = lockprune.prune_days()
+        except ValueError as e:          # __main__ refuses it up front; direct callers get it here
+            raise FirmAEError("lock", ExitCode.USAGE, str(e))
+        if days is None:
+            return
+        try:
+            removed, scanned = lockprune.prune(locks, days * lockprune.DAY)
+        except OSError as e:
+            self.say.debug("lock pruning skipped: %s" % e)
+            return
+        self.say.debug("pruned %d of %d firmware lock files (FIRMAE_LOCK_PRUNE_DAYS=%d)"
+                       % (removed, scanned, days))
+
+    def _acquire_slot(self):
+        """FIRMAE_MAX_PARALLEL=N (opt-in; unset: returns at once, creates
+        nothing): hold one of N global slots (firmae/slots.py) until the end
+        of this firmware. Taken after the firmware lock -- a second run of the
+        same firmware fails with BUSY at once instead of waiting -- and given
+        back in _release_lock, after release_emulation."""
+        try:
+            n = slots.max_parallel()
+            timeout = slots.slot_timeout()
+        except ValueError as e:          # __main__ refuses it up front; direct callers get it here
+            raise FirmAEError("slot", ExitCode.USAGE, str(e))
+        if n is None:
+            return
+        t0 = time.monotonic()
+        waited = False
+
+        def notify(elapsed):
+            nonlocal waited
+            if not waited:
+                self.say.info("waiting for a free slot (FIRMAE_MAX_PARALLEL=%d)" % n, "slot")
+            else:
+                # No IID yet: Reporter buffers log entries until bind().
+                # Keep only the start and total duration, even for an endless wait.
+                self.say.plain("[*] still waiting for a free slot (FIRMAE_MAX_PARALLEL=%d, %ds so far)"
+                               % (n, elapsed))
+            waited = True
+        try:
+            self._slot_fd = slots.acquire(self.cfg.SCRATCH_DIR, n, timeout, notify=notify)
+        except slots.SlotBusy:
+            raise FirmAEError("slot", ExitCode.BUSY, "no free slot (FIRMAE_MAX_PARALLEL=%d) after %ds; "
+                              "skipping this firmware" % (n, timeout))
+        except slots.SlotError as e:
+            raise FirmAEError("slot", ExitCode.INTERNAL, str(e))
+        if waited:
+            self.say.info("got a free slot after %ds (FIRMAE_MAX_PARALLEL=%d)"
+                          % (round(time.monotonic() - t0), n), "slot")
+        else:
+            self.say.debug("got a free slot without waiting (FIRMAE_MAX_PARALLEL=%d)" % n)
+
     def _acquire_lock(self, workdir, iid):
         """flock scratch/<IID>/.firmae.lock. Kept besides the firmware lock: it
         is what anything else that works on scratch/<IID> can take, and it costs
@@ -180,7 +285,8 @@ class Pipeline:
         self._lock_fd = self._flock(os.path.join(workdir, LOCK_NAME), "image %s" % iid)
 
     def _release_lock(self):
-        for name in ("_lock_fd", "_fw_lock_fd"):    # reverse order of acquisition
+        # the slot (if any) goes with the locks: only after release_emulation
+        for name in ("_slot_fd", "_lock_fd", "_fw_lock_fd"):
             fd = getattr(self, name)
             if fd is not None:
                 os.close(fd)                 # closing the only fd drops the flock
@@ -561,6 +667,8 @@ class Pipeline:
         # Before the first stage that writes: a run that cannot get this lock
         # touches nothing (BUSY, no extractor, no release_emulation).
         self._acquire_firmware_lock(infile, digest)
+        # FIRMAE_MAX_PARALLEL: may wait here, holding only the firmware lock
+        self._acquire_slot()
         t_start = time.monotonic()
         self._extract("-nk", infile, brand_args)
 

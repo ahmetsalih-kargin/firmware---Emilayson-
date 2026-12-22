@@ -36,6 +36,21 @@ sudo ./run.sh -c dlink firmwares/dlink/router.bin
 
 Docker kullanıyorsan hazırlanmış Linux ortamında `./docker-init.sh` ile `fcore:24.04` imajını oluştur. Panelde Docker çalıştırıcısını seç. Windows’ta ilgili WSL2 dağıtımı için Docker Desktop bütünleştirmesi açık olmalıdır. Panel, Docker yardımcısının `org.firmae.managed=true` etiketiyle oluşturduğu konteynerleri yönetir.
 
+## Kaynak sınırlarını ayarla
+
+Linux üzerinde aynı anda en fazla iki iş çalıştırmak ve her QEMU sürecine 2 GiB bellek, 1,5 çekirdek ve 256 görev ayırmak için şu örneği kullanabilirsin. Bu değerler üst sınırdır. Varsayılan olarak bu sınırlar kapalıdır.
+
+```sh
+sudo env FIRMAE_MAX_PARALLEL=2 FIRMAE_SLOT_TIMEOUT=300 \
+  FIRMAE_QEMU_MEM_MAX=2G FIRMAE_QEMU_CPU_QUOTA=150 FIRMAE_QEMU_TASKS_MAX=256 \
+  ./run.sh -c dlink firmwares/dlink/router.bin
+```
+
+- **Eşzamanlı işler** için aynı `scratch/` dizinini paylaşan tüm çağrılarda aynı `FIRMAE_MAX_PARALLEL` değerini kullan (1–1024). Boş veya `0` sınırı kaldırır. `FIRMAE_SLOT_TIMEOUT` saniye cinsindendir. Boş veya `0` süresiz bekler. Örnekte 300 saniyede yer açılmazsa iş `75` (BUSY) koduyla döner.
+- **QEMU** için systemd ve cgroup v2 gerekir. CPU değeri tek çekirdeğin yüzdesidir. Bellek sınırı verildiğinde takas kapatılır. Sınır denetimi başarısız olursa QEMU başlatılmaz. Ayarları tek başına sınamak için yukarıdaki komutun son satırını `python3 -I firmae/limits.py check` ile değiştir.
+- **Docker** yardımcısında konteyner başına `FIRMAE_DOCKER_MEMORY=2g`, `FIRMAE_DOCKER_CPUS=1.5` ve `FIRMAE_DOCKER_PIDS=256` kullan. Yardımcı `FIRMAE_QEMU_*` sınırlarını reddeder. `FIRMAE_MAX_PARALLEL` her yardımcı sürecinin kendi işçi sayısını sınırlar. Ayrı yardımcılar ortak bir sıra kullanmaz.
+- **Kilit temizliği** için `sudo python3 -m firmae prune-locks 7` en az yedi günlük boşta kalan firmware kilitlerini temizler. Gün sayısı verilmezse yedi gün kullanılır. Her iş başında otomatik temizlik için `FIRMAE_LOCK_PRUNE_DAYS` değerini 0–3650 arasında ayarla. `0` tüm boşta kalan kilitleri kapsar. Otomatik temizlik varsayılan olarak kapalıdır.
+
 ## Bir koşunun sonucunu oku
 
 Panelde aşama çıktısını canlı izleyebilirsin. Her imajın sayısal bir kimliği (IID) vardır. Aynı kimlik kullanılarak sonuçlara diskten de ulaşılabilir.

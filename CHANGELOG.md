@@ -6,6 +6,13 @@ All changes are relative to upstream `master` `653565b`. Step numbers refer to
 
 ## [Unreleased] — refactor/hardening
 
+### Kaynak sınırları ve kilit yönetimi
+
+- QEMU için isteğe bağlı bellek, CPU ve görev sınırları eklendi. İlk ve son emülasyon aşamaları, doğrudan çağrıldıklarında da istenen sınırları denetler. Docker yardımcısının konteyner sınırları ayrı ayarlanır. [Kullanım örnekleri](README.md#kaynak-sınırlarını-ayarla)
+- `FIRMAE_MAX_PARALLEL` ile eşzamanlı iş sayısı, `FIRMAE_SLOT_TIMEOUT` ile bekleme süresi sınırlanabilir. Beklerken geçmiş bildirimler bellekte birikmez.
+- `prune-locks` yalnızca serbest firmware kilitlerini temizler. Temizlik sırasında değişen kilitler yeniden alınır. Firmware ve imaj kilitleri, özel dosyalara veya birden çok sabit bağı olan dosyalara PID yazmayı reddeder.
+- Paneldeki Docker durum sorguları dört saniyelik ortak süreyi paylaşır. Süre tükenince kalan sorgular başlatılmaz ve panel eksik durum bilgisi için hata döndürür.
+
 ### 10 Aralık 2026 — Çıkarım kotası ve konuk NVRAM uyumluluğu
 
 - Ayrıcalıksız çıkarım çalışanının geçici dosyaları tek kotayı paylaşır. Büyük firmware'ler için `FIRMAE_EXTRACT_TMP_MIB` ayarlanabilir. Bu sürümün varsayılan çıkarım yolu Landlock ABI 3 ve `tmpfs` bağlama desteği gerektirir. Bu, Linux 6.2 veya üzeri bir çekirdek ve `/sys/kernel/security/lsm` listesinde `landlock` girdisi demektir. Ubuntu 22.04 GA (5.15), Debian 12 (6.1) ve eski WSL2 (5.15) çekirdeklerinde root olarak çıkarım `Cannot isolate extraction worker…` hatasıyla reddedilir.

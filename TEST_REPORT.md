@@ -1,5 +1,20 @@
 # FirmAE Test Raporu
 
+## Kaynak sınırları, kilitler ve panel durum sorgusu
+
+Linux testleri WSL üzerindeki geçici kopyalarda çalıştı. Taban `278abc6` idi. Kaynak sınırı değişiklikleri ve bu turdaki düzeltmeler eklendi. Önceden düzenlenmiş `gui/runner.py`, `gui/security.py`, `gui/static/app.js` ve `gui/static/index.html` dosyalarının yerel değişiklikleri bu kopyalara alınmadı.
+
+| Denetim | Sonuç |
+| --- | --- |
+| İlk geniş koşu | 2.902 geçti. Panel HTTP isteği zaman aşımına uğradı. QEMU testi, çağıranın eklediği `PYTHONDONTWRITEBYTECODE` değişkenini beklemiyordu. Yönetici yetkisi isteyen iki kota testi atlandı. |
+| Yeniden doğrulama | Docker durum sorguları dört saniyeyi paylaşacak biçimde düzeltildi. QEMU testi artık ortamını kendisi kuruyor ve ek değişkenin de iletildiğini doğruluyor. İki başarısız test düzeltme sonrası geçti. İki kota testi ayrı bir bağlama alanında yönetici yetkisiyle geçti. |
+| Ek kapsam | Yeni dört test doğrudan QEMU çağrısında uygulanamayan sınırı, 120 bekleme hatırlatmasının günlüğe birikmemesini ve iki Docker zamanlama durumunu kapsıyor. Scrapy ortamında iki test geçti. Bir bağımlılık kullanımdan kaldırma uyarısı verdi. |
+| Kilit stres testi | Bir tekrarda iki saniyede süreçler kilidi 11 ve 13 kez aldı. Eşzamanlı sahiplik görülmedi, ancak süreç başına 20'den fazla edinim koşulu sağlanmadı. Süre altı saniyeye çıkarıldı. Eşik değişmedi. Son 66 testlik koşu ve iki stres testinin ek tekrarı geçti. |
+| NVRAM | 180 saniyeye ayarlanan test 5.540 döngü tamamladı. 12 örnekte RSS 1.712 KiB, açık dosya sayısı 3–5 idi. Ayrı bir NVRAM API koşusunda ASan, LSan ve UBSan hata bildirmedi. `nvram_set_default_image` içindeki `system()` dönüş değerinin kullanılmadığına ilişkin derleyici uyarısı sürüyor. |
+| Gerçek kaynak sınırları | İlk ve son QEMU kapsamlarında deneme süreçleri ve ağsız, salt okunur bir Docker konteyneri aynı değerleri okudu. `memory.max=268435456`, `memory.swap.max=0`, `cpu.max=50000 100000`, `pids.max=32`. Docker denemesinde yerel `postgres:16-alpine` imajından yalnızca `cat` çalıştırıldı. |
+
+Birleşik kapsam **2.913 farklı test**. Tekrarlar sayılmadı. Son değişikliklerden sonra ilgili testler yeniden çalıştırıldı. Tüm paket son haliyle tek seferde çalıştırılmadı. Bu turda 48 saatlik bellek testi veya kaynak sınırlarıyla gerçek firmware açılışı yapılmadı.
+
 ## 10 Aralık 2026 — Çıkarım kotası, MIPS little-endian ve Docker
 
 | Kontrol | Ölçülen sonuç |

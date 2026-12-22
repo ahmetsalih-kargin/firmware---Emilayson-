@@ -497,6 +497,29 @@ def test_concurrent_uploads_to_same_file(gui_server, fake_workspace, monkeypatch
     assert not list(path.parent.glob(".upload-*"))
 
 
+@pytest.mark.parametrize("finish", [True, False])
+def test_docker_status_shares_one_deadline(monkeypatch, finish):
+    now = [100.0]
+    calls = []
+
+    def query(args, timeout):
+        calls.append((args[0], timeout))
+        now[0] += 1 if finish else 2
+        return 0, {"info": "{}", "images": "fcore:24.04", "ps": ""}[args[0]], ""
+
+    monkeypatch.setattr(docker_mgr, "docker_available", lambda: True)
+    monkeypatch.setattr(docker_mgr, "_run_docker", query)
+    monkeypatch.setattr(docker_mgr.time, "monotonic", lambda: now[0])
+    status = docker_mgr.get_docker_status()
+    assert status["daemon_running"] and status["image_ready"]
+    if finish:
+        assert calls == [("info", 4), ("images", 3), ("ps", 2)]
+        assert not status["error"]
+    else:
+        assert calls == [("info", 4), ("images", 2)]
+        assert "timeout" in status["error"]
+
+
 def test_docker_operations_require_labeled_container_id(monkeypatch):
     full_id = "abcdef01" * 8
     calls = []

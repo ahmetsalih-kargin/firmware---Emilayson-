@@ -433,10 +433,15 @@ def test_hostile_cwd_and_pythonpath_cannot_replace_the_code(tree, tmp_path, arch
 def test_python_variables_reach_qemu_unchanged(tree):
     """-I ignores PYTHON* for the interpreter only; QEMU's environment is the caller's."""
     root, env, out = tree
-    env = dict(env, PYTHONPATH="/nonexistent", PYTHONFOO="bar", PYTHONHASHSEED="3", MY_VAR="x y")
+    # The stub prints every PYTHON* variable. Control the full input even
+    # when the test runner exports additional interpreter settings.
+    env = {k: v for k, v in env.items() if not k.startswith("PYTHON")}
+    env.update(PYTHONPATH="/nonexistent", PYTHONFOO="bar", PYTHONHASHSEED="3",
+               PYTHONDONTWRITEBYTECODE="1", MY_VAR="x y")
     assert subprocess.run([str(root / "scripts/run.mipseb.sh"), "1", INIT], cwd=str(root), env=env, timeout=60).returncode == 0
     seen = Path(str(out) + ".env").read_text().splitlines()
-    assert seen == ["MY_VAR=x y", "PYTHONFOO=bar", "PYTHONHASHSEED=3", "PYTHONPATH=/nonexistent"]
+    assert seen == ["MY_VAR=x y", "PYTHONDONTWRITEBYTECODE=1", "PYTHONFOO=bar",
+                    "PYTHONHASHSEED=3", "PYTHONPATH=/nonexistent"]
 
 
 @pytest.mark.linux
