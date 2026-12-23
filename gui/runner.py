@@ -57,13 +57,17 @@ EXIT_CODE_INFO = {
 
 MODE_FLAGS = {
     "check": "-c",
+    "analyze": "-a",
     "run": "-r",
+    "debug": "-d",
     "boot": "-b",
 }
 
 DOCKER_MODE_FLAGS = {
     "check": "-ec",
+    "analyze": "-ea",
     "run": "-er",
+    "debug": "-ed",
 }
 
 _STAGE_PATTERNS = [
@@ -397,7 +401,7 @@ class JobManager:
 
         if runner == "docker":
             if payload.get("docker_privileged"):
-                env_overrides["FIRMAE_DOCKER_PRIVILEGED"] = "1"
+                raise ValueError("Privileged Docker mode is disabled")
             if payload.get("docker_apparmor_unconfined"):
                 env_overrides["FIRMAE_DOCKER_APPARMOR"] = "unconfined"
 
@@ -428,13 +432,13 @@ class JobManager:
                 prefix += ["--cd", wsl_root, "--", "env"]
                 for k, v in env_overrides.items():
                     prefix.append(f"{k}={v}")
-                if flag == "-ec":
+                if flag in ("-ec", "-ea"):
                     cmd = prefix + ["python3", "docker-helper.py", flag, brand, wsl_fw]
                 else:
                     cmd = prefix + ["python3", "docker-helper.py", flag, wsl_fw]
             else:
                 py = sys.executable or "python3"
-                if flag == "-ec":
+                if flag in ("-ec", "-ea"):
                     cmd = [py, "docker-helper.py", flag, brand, fw_abs]
                 else:
                     cmd = [py, "docker-helper.py", flag, fw_abs]

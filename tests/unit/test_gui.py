@@ -257,6 +257,12 @@ def test_runner_command_validation(fake_workspace):
     assert env["FIRMAE_TIMEOUT_NETWORK"] == "900"
     assert meta["mode"] == "check"
 
+    with pytest.raises(ValueError, match="Privileged Docker mode is disabled"):
+        jm.build_emulation_command({
+            "runner": "docker", "mode": "check", "brand": "dlink",
+            "firmware": "dlink/DIR-868L.zip", "docker_privileged": True,
+        })
+
     # Boot mode is disallowed in Docker
     with pytest.raises(ValueError):
         jm.build_emulation_command({

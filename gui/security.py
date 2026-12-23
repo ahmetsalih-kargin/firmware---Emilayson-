@@ -24,8 +24,8 @@ FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,180}$")
 CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 # Valid FirmAE run modes
-VALID_MODES = ("check", "run", "boot")
-DOCKER_MODES = ("check", "run")
+VALID_MODES = ("check", "analyze", "run", "debug", "boot")
+DOCKER_MODES = ("check", "analyze", "run", "debug")
 VALID_RUNNERS = ("local", "docker")
 
 # Environment timeout cap (same 7-day cap as firmae/pipeline.py)

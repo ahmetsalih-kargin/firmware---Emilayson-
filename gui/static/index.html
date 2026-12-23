@@ -188,8 +188,14 @@
                     <button type="button" class="mode-pill active" data-mode="check">
                       <strong>Check</strong><span>-c</span>
                     </button>
+                    <button type="button" class="mode-pill" data-mode="analyze">
+                      <strong>Analyze</strong><span>-a</span>
+                    </button>
                     <button type="button" class="mode-pill" data-mode="run">
                       <strong>Run</strong><span>-r</span>
+                    </button>
+                    <button type="button" class="mode-pill" data-mode="debug">
+                      <strong>Debug</strong><span>-d</span>
                     </button>
                     <button type="button" class="mode-pill" data-mode="boot">
                       <strong>Boot</strong><span>-b</span>
@@ -291,13 +297,6 @@
                         <span>
                           <strong>FIRMAE_DOCKER_APPARMOR=unconfined</strong>
                           <small data-i18n="run.apparmorHint">AppArmor aktif Docker daemon üzerinde mount için gerekli</small>
-                        </span>
-                      </label>
-                      <label class="toggle-row">
-                        <input type="checkbox" id="optDockerPrivileged" />
-                        <span>
-                          <strong>FIRMAE_DOCKER_PRIVILEGED=1</strong>
-                          <small data-i18n="run.privHint">Eski --privileged modu (daha düşük izolasyon)</small>
                         </span>
                       </label>
                     </div>
@@ -740,6 +739,14 @@
                 <div class="guide-mode-card">
                   <div class="mono"><strong>Run (-r)</strong></div>
                   <p data-i18n="guide.mRun">Emülasyonu açık bırakır. Cihazın web yönetim paneline tarayıcıdan bağlanıp manuel test yapabilirsin.</p>
+                </div>
+                <div class="guide-mode-card">
+                  <div class="mono"><strong>Analyze (-a)</strong></div>
+                  <p data-i18n="guide.mAnalyze">FirmAE'nin otomatik zafiyet analiz araçlarını (fuzzer, routersploit, nmap) çalıştırır.</p>
+                </div>
+                <div class="guide-mode-card">
+                  <div class="mono"><strong>Debug (-d)</strong></div>
+                  <p data-i18n="guide.mDebug">Yalnızca yerel QEMU seri konsoluna bağlanır. Ağ üzerinden kabuk açmaz.</p>
                 </div>
                 <div class="guide-mode-card">
                   <div class="mono"><strong>Boot (-b)</strong></div>

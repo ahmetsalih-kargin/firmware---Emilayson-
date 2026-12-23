@@ -49,8 +49,8 @@
       "guide.s5Title": "Diğer Modlar ve İleri Analiz",
       "guide.s5Sub": "Check (-c) başarılı olduktan sonra ihtiyacına göre aşağıdaki modları kullanabilirsin:",
       "guide.mRun": "Emülasyonu açık bırakır. Cihazın web yönetim paneline tarayıcıdan bağlanıp manuel test yapabilirsin.",
-
-
+      "guide.mAnalyze": "FirmAE'nin otomatik zafiyet analiz araçlarını (fuzzer, routersploit, nmap) çalıştırır.",
+      "guide.mDebug": "Yalnızca yerel QEMU seri konsoluna bağlanır. Ağ üzerinden kabuk açmaz.",
       "guide.mBoot": "QEMU çekirdek açılış hata ayıklaması yapar (yalnızca Yerel / WSL2 modunda kullanılabilir).",
       "guide.errTitle": "Sık Karşılaşılan Çıkış Kodları ve Çözümleri",
       "guide.colCode": "Kod",
@@ -109,15 +109,14 @@
       "run.hwprofileHint": "Donanım bağımlılık profili oluştur (hw_profile.json)",
       "run.hwmockHint": "libhwmock önyüklemesi (binaries/libhwmock.so.<arch> gerekir)",
       "run.apparmorHint": "AppArmor aktif Docker daemon üzerinde mount için gerekli",
-      "run.privHint": "Eski --privileged modu (daha düşük izolasyon)",
       "run.wslDistro": "WSL Dağıtımı",
       "run.start": "Emülasyonu Başlat",
       "run.noFirmwares": "firmwares/ klasöründe dosya yok — aşağıdan yükleyin",
       "run.defaultConf": "(Varsayılan watchdog tablosu)",
       "mode.check": "Ağ ve web erişimini test eder, ardından emülasyonu temizleyip kapatır.",
-
+      "mode.analyze": "FirmAE zafiyet analizini (fuzzer / routersploit / nmap) çalıştırır.",
       "mode.run": "Emülasyonu açık bırakır; web arayüzünü tarayıcıdan inceleyebilirsiniz.",
-
+      "mode.debug": "Yerel QEMU seri konsolunda hata ayıklama.",
       "mode.boot": "QEMU çekirdek açılış hata ayıklama modu (yalnızca yerel/WSL2).",
       "runnerHint.localWin": "Windows algılandı: Yerel mod WSL2 (wsl -u root) üzerinden ./run.sh çalıştırır.",
       "runnerHint.localRoot": "Root olarak çalışıyor — ./run.sh doğrudan çalıştırılacak.",
@@ -238,8 +237,8 @@
       "guide.s5Title": "Advanced Modes & Analysis",
       "guide.s5Sub": "Once Check (-c) succeeds, use the other modes depending on your goal:",
       "guide.mRun": "Keeps the emulation running so you can browse and manually test the emulated device web panel.",
-
-
+      "guide.mAnalyze": "Runs FirmAE's automated vulnerability analyzers (fuzzer, routersploit, nmap).",
+      "guide.mDebug": "Connects only to the local QEMU serial console. No network shell is started.",
       "guide.mBoot": "QEMU kernel boot debugging (available in Local / WSL2 mode only).",
       "guide.errTitle": "Common Exit Codes & How to Fix Them",
       "guide.colCode": "Code",
@@ -298,15 +297,14 @@
       "run.hwprofileHint": "Generate hardware dependency profile (hw_profile.json)",
       "run.hwmockHint": "Preload libhwmock (requires binaries/libhwmock.so.<arch>)",
       "run.apparmorHint": "Required for mounts on AppArmor-enabled Docker daemons",
-      "run.privHint": "Legacy --privileged mode (weaker isolation)",
       "run.wslDistro": "WSL Distribution",
       "run.start": "Start Emulation",
       "run.noFirmwares": "No files in firmwares/ — upload one below",
       "run.defaultConf": "(Default watchdog table)",
       "mode.check": "Tests network & web reachability, then cleans up and exits.",
-
+      "mode.analyze": "Runs FirmAE vulnerability analyzers (fuzzer / routersploit / nmap).",
       "mode.run": "Keeps emulation running so you can browse the emulated web UI.",
-
+      "mode.debug": "Debug using the local QEMU serial console.",
       "mode.boot": "QEMU kernel boot debugging (local/WSL2 only).",
       "runnerHint.localWin": "Windows detected: Local mode executes ./run.sh inside WSL2 (wsl -u root).",
       "runnerHint.localRoot": "Running as root — ./run.sh will execute directly.",
@@ -1757,7 +1755,6 @@
         timeout_hwprofile: document.getElementById("optToHwprofile").value,
         db_port: document.getElementById("optDbPort").value,
         docker_apparmor_unconfined: document.getElementById("optDockerApparmor").checked,
-        docker_privileged: document.getElementById("optDockerPrivileged").checked,
         wsl_distro: document.getElementById("optWslDistro").value,
       };
       try {
