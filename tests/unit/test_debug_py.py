@@ -1,88 +1,33 @@
-"""debug.py: tap interface naming and socket timeouts (no real guest needed)."""
-
+"""The debug entry point only accepts a private local serial socket."""
 import socket
-import sys
-from pathlib import Path
 
 import pytest
 
-REPO = Path(__file__).resolve().parent.parent.parent
-sys.path.insert(0, str(REPO))
-debug = pytest.importorskip("debug")
+import debug
 
-LINK = """\
-1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN
-2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP
-7: tap5_1: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc pfifo_fast state DOWN
-8: tap5_0@NONE: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc pfifo_fast state DOWN
-9: tap55_0: <BROADCAST,MULTICAST,UP> mtu 1500
-10: tap5: <BROADCAST,MULTICAST,UP> mtu 1500
-"""
+pytestmark = pytest.mark.linux
 
 
-def test_parse_tap_ifaces_matches_only_this_iid_and_sorts():
-    assert debug.parse_tap_ifaces(LINK, 5) == ["tap5_0", "tap5_1"]
-    assert debug.parse_tap_ifaces(LINK, 55) == ["tap55_0"]
-    assert debug.parse_tap_ifaces(LINK, 6) == []
-    assert debug.parse_tap_ifaces("garbage\n\n", 5) == []
+@pytest.mark.parametrize("value", ["", "-1", "1/..", "1,exec", "1\n", "²", "1" * 21])
+def test_invalid_image_is_refused(value):
+    assert debug.main([value]) == 2
 
 
-def make_helper(tmp_path, monkeypatch):
-    d = tmp_path / "scratch" / "5"
-    d.mkdir(parents=True)
-    (d / "name").write_text("fw\n")
-    (d / "ip").write_text("127.0.0.1\n")
+def test_debug_only_opens_the_private_serial_socket(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    return debug.firmae_helper(5)
-
-
-def test_tap_interface_defaults_to_first_tap_zero(tmp_path, monkeypatch):
-    fh = make_helper(tmp_path, monkeypatch)
-
-    def run(*a, **k):
-        raise FileNotFoundError("no ip")
-
-    monkeypatch.setattr(debug.subprocess, "run", run)
-    assert fh.tap_interface() == "tap5_0"
-
-
-def test_tcpdump_uses_real_interface_name(tmp_path, monkeypatch):
-    fh = make_helper(tmp_path, monkeypatch)
-    monkeypatch.setattr(fh, "tap_interface", lambda: "tap5_0")
-    monkeypatch.setattr("builtins.input", lambda prompt: "-n port 80")
-    called = []
-    monkeypatch.setattr(debug.subprocess, "call", called.append)
-    fh.tcpdump()
-    assert called == [["sudo", "tcpdump", "-i", "tap5_0", "-n", "port", "80"]]
-
-
-def test_silent_guest_times_out_instead_of_hanging(tmp_path, monkeypatch, capsys):
-    fh = make_helper(tmp_path, monkeypatch)
-    srv = socket.socket()
-    srv.bind(("127.0.0.1", 0))
-    srv.listen(1)
-    port = srv.getsockname()[1]
-    monkeypatch.setattr(debug, "NETCAT_TIMEOUT", 0.3)
-    monkeypatch.setattr(debug.time, "sleep", lambda s: None)
-    real_connect = socket.socket.connect
-    monkeypatch.setattr(socket.socket, "connect", lambda s, addr: real_connect(s, ("127.0.0.1", port)))
-    try:
-        assert fh.sendrecv("ps\n") == ""     # server accepts but never answers
-    finally:
-        srv.close()
-    out = capsys.readouterr().out
-    assert "no reply from the guest" in out
-    assert fh.netcatOn is False
-
-
-def test_connect_failure_is_reported(tmp_path, monkeypatch, capsys):
-    fh = make_helper(tmp_path, monkeypatch)
-    srv = socket.socket()
-    srv.bind(("127.0.0.1", 0))
-    port = srv.getsockname()[1]
-    srv.close()                                # nothing listens here
-    real_connect = socket.socket.connect
-    monkeypatch.setattr(socket.socket, "connect", lambda s, addr: real_connect(s, ("127.0.0.1", port)))
-    fh.connect()
-    assert fh.netcatOn is False
-    assert "failed to connect netcat" in capsys.readouterr().out
+    run = tmp_path / "scratch/5/run"
+    run.mkdir(mode=0o700, parents=True)
+    calls = []
+    monkeypatch.setattr(debug.subprocess, "call", lambda argv: calls.append(argv) or 0)
+    path = "./scratch/5/run/serial1.sock"
+    assert debug.main(["5"]) == 1
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind(path)
+        run.chmod(0o755)
+        assert debug.main(["5"]) == 1
+        run.chmod(0o700)
+        assert debug.main(["5"]) == 0
+        (run / "serial1.sock").rename(run / "other")
+        (run / "serial1.sock").symlink_to("other")
+        assert debug.main(["5"]) == 1
+    assert calls == [["socat", "-", "UNIX-CONNECT:" + path]]

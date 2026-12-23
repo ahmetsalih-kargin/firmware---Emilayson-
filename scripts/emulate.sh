@@ -272,6 +272,15 @@ QEMU_ROOTFS=`get_qemu_disk ${ARCHEND}`
 # one word per line. Any failure stops here, before anything is touched: never
 # run unlimited when limits were asked for. None of the variables set (or all
 # empty): nothing is run and the QEMU command line is exactly what it was.
+# Match firmae.qemu.drop_guest_privileges. QEMU drops privileges after
+# opening its image and TAP descriptors, before it starts guest execution.
+if (( EUID == 0 )); then
+    if ! [[ $(id -u firmae-qemu) =~ ^[1-9][0-9]*$ && $(id -g firmae-qemu) =~ ^[1-9][0-9]*$ ]] ||
+       [ ! -x /usr/bin/setpriv ]; then
+        echo "Error: a dedicated unprivileged firmae-qemu account and setpriv are required" >&2
+        exit 3
+    fi
+fi
 LIMIT_PREFIX=()
 if [ -n "${FIRMAE_QEMU_MEM_MAX:-}${FIRMAE_QEMU_CPU_QUOTA:-}${FIRMAE_QEMU_TASKS_MAX:-}" ]; then
     if ! LIMIT_WORDS=$(python3 -I "${FIRMAE_DIR}/firmae/limits.py" prefix final "${IID}"); then
@@ -298,13 +307,14 @@ rm -f "${WORK_DIR}"/run/*.sock
 # TAP device and host-side device (the VLAN on it, if any) of network j; set
 # by start_net as it goes. stop_net leaves out an argument that is not set
 # yet, as the unquoted ${TAPDEV_j} of the old script expanded to nothing.
+TAP_PREFIX=$(tap_prefix "$IID") || exit 1
 TAPDEV=()
 HOSTNETDEV=()
 
 start_net () {
     local j
     for (( j=0; j<${#NET_HOSTIP[@]}; j++ )); do
-        TAPDEV[j]=tap${IID}_${j}
+        TAPDEV[j]=${TAP_PREFIX}${j}
         HOSTNETDEV[j]=${TAPDEV[j]}
         echo "Creating TAP device ${TAPDEV[j]}..."
         sudo tunctl -t "${TAPDEV[j]}" -u "${USER}"
@@ -363,7 +373,7 @@ cleanup () {
     fi
     if ${NET_STARTED}; then
         stop_net
-        unisolate_guest_network ${IID}
+        if (( ${#TAPDEV[@]} )); then unisolate_guest_network "$IID"; fi
     fi
     echo "Done!"
     exit ${rc}
@@ -398,10 +408,7 @@ echo "${NET_BRIDGE}" > "${WORK_DIR}/image/firmadyne/net_bridge"
 echo "${NET_INTERFACE}" > "${WORK_DIR}/image/firmadyne/net_interface"
 
 echo "#!/firmadyne/sh" > "${WORK_DIR}/image/firmadyne/debug.sh"
-if [[ "${RUN_MODE}" == *debug* ]]; then
-    echo "while (true); do /firmadyne/busybox nc -lp 31337 -e /firmadyne/sh; done &" >> "${WORK_DIR}/image/firmadyne/debug.sh"
-    echo "/firmadyne/busybox telnetd -p 31338 -l /firmadyne/sh" >> "${WORK_DIR}/image/firmadyne/debug.sh"
-fi
+# Reset scripts from older images too. Debugging is local to the serial socket.
 chmod a+x "${WORK_DIR}/image/firmadyne/debug.sh"
 
 sleep 1
@@ -415,7 +422,9 @@ start_net
 
 # the guest must not open connections to the host or be routed anywhere
 # (rules removed again by cleanup(); see isolate_guest_network in firmae.config)
-isolate_guest_network ${IID}
+if (( ${#TAPDEV[@]} )); then
+    isolate_guest_network "$IID" || exit 1
+fi
 
 # user network: these loopback ports were free when makeNetwork.py chose them
 # (scratch/<IID>/hostfwd); stop with a clear error if one has been taken since,
@@ -470,6 +479,11 @@ QEMU_ARGS=(${QEMU_BOOT[@]+"${QEMU_BOOT[@]}"} -m 1024 -M "${QEMU_MACHINE}" -kerne
     -monitor "unix:${WORK_DIR}/run/monitor.sock,server,nowait"
     -display none
     "${QEMU_NETWORK[@]}")
+if (( EUID == 0 )); then
+    QEMU_ARGS=(--no-new-privs -- "$QEMU" "${QEMU_ARGS[@]}" -runas firmae-qemu
+               -sandbox on,obsolete=deny,spawn=deny,resourcecontrol=deny)
+    QEMU=/usr/bin/setpriv
+fi
 if [ ${#LIMIT_PREFIX[@]} -gt 0 ] && [ "${EMU_ARCH}" = arm ]; then
     QEMU_AUDIO_DRV=none ${LIMIT_PREFIX[@]+"${LIMIT_PREFIX[@]}"} "${QEMU}" "${QEMU_ARGS[@]}" &
 elif [ ${#LIMIT_PREFIX[@]} -gt 0 ]; then

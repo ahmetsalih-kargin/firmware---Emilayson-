@@ -48,9 +48,9 @@ def test_normal_end_tears_the_network_down_once(world):
     out, _ = p.communicate(timeout=60)
     assert p.returncode == 0, out
     c = world.calls()
-    assert "tunctl -t tap1_0 -u %s" % USER in c
-    assert c[-2:] == ["ip link set tap1_0 down", "tunctl -d tap1_0"]
-    assert c.count("tunctl -d tap1_0") == 1
+    assert f"tunctl -t {world.prefix}0 -u %s" % USER in c
+    assert c[-2:] == [f"ip link set {world.prefix}0 down", f"tunctl -d {world.prefix}0"]
+    assert c.count(f"tunctl -d {world.prefix}0") == 1
     assert c.count("del_partition /dev/fakeloop0") == 1
     assert "qemu exit" in c
     assert out.rstrip().endswith("Done!")
@@ -71,7 +71,7 @@ def test_interrupt_stops_qemu_and_cleans_up(world, how, expected_rc):
     assert p.returncode == expected_rc, out
     c = world.calls()
     assert "qemu got TERM" in c
-    assert c[-2:] == ["ip link set tap1_0 down", "tunctl -d tap1_0"]
+    assert c[-2:] == [f"ip link set {world.prefix}0 down", f"tunctl -d {world.prefix}0"]
     for _ in range(50):
         if gone(q):
             break
@@ -92,7 +92,7 @@ def test_the_started_pid_is_the_emulation(world):
     assert argv[1:5] == [b"./scripts/emulate.sh", b"./scratch/1/run.sh", b"1", b"."]
     p.send_signal(signal.SIGTERM)
     p.communicate(timeout=30)
-    assert world.calls()[-1] == "tunctl -d tap1_0"   # cleanup done before the PID went away
+    assert world.calls()[-1] == f"tunctl -d {world.prefix}0"   # cleanup done before the PID went away
 
 
 def test_qemu_pids_still_finds_this_images_qemu(world, tmp_path):
@@ -131,7 +131,7 @@ def test_isolation_is_in_place_while_qemu_runs_and_gone_afterwards(world, how):
     qemu = next(i for i, c in enumerate(log) if c.startswith("qemu start"))
     removed = max(i for i, c in enumerate(log) if c.startswith("iptables -D FORWARD"))
     assert first_fw < qemu < removed
-    assert log.index("tunctl -t tap1_0 -u %s" % USER) < first_fw
+    assert log.index(f"tunctl -t {world.prefix}0 -u %s" % USER) < first_fw
     assert world.rules.read_text() == ""
 
 
@@ -141,7 +141,7 @@ def test_start_net_failure_still_removes_what_was_created(world):
     assert p.returncode != 0
     c = world.calls()
     assert not any(x.startswith("qemu start") for x in c)
-    assert "tunctl -d tap1_0" in c               # was skipped before: set -e exited first
+    assert f"tunctl -d {world.prefix}0" in c               # was skipped before: set -e exited first
     assert not any(x.startswith("qemu start") for x in world.calls(firewall=True))
 
 
@@ -156,7 +156,7 @@ def test_image_preparation_failure_releases_the_loop_device(world):
 
 @pytest.mark.parametrize("mode,kernel_args,debug_lines", [
     ("run.sh", "user_debug=0 firmadyne.syscall=1", 1),
-    ("run_debug.sh", "user_debug=0 firmadyne.syscall=1", 3),
+    ("run_debug.sh", "user_debug=0 firmadyne.syscall=1", 1),
     ("run_analyze.sh", "user_debug=31 firmadyne.syscall=32", 1),
     ("run_boot.sh", "user_debug=0 firmadyne.syscall=1", 1),
 ])
@@ -275,3 +275,13 @@ def test_exported_cdpath_changes_nothing(world, tmp_path, cwd):
     assert p.returncode == ref.returncode == 0, out
     assert out == ref_out and norm(world.calls(), p.pid) == ref_calls
     assert str(decoy) not in out and not any(str(decoy) in c for c in world.calls())
+
+
+def test_failed_ipv6_setup_never_runs_qemu(world):
+    world.stub("ip6tables", "exit 1")
+    p = world.start(QEMU_EXIT_AFTER="0.1")
+    output, _ = p.communicate(timeout=60)
+    assert p.returncode != 0 and "ip6tables" in output
+    assert not any(c.startswith("qemu start") for c in world.calls())
+    assert world.rules.read_text() == ""
+    assert f"tunctl -d {world.prefix}0" in world.calls()

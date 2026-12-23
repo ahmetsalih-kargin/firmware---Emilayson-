@@ -529,3 +529,26 @@ def test_shipped_config_defaults_are_exactly_true(repo_root):
     text = (repo_root / "firmae.config").read_text().splitlines()
     for var in ("FIRMAE_NET", "FIRMAE_NVRAM", "FIRMAE_KERNEL", "FIRMAE_ETC"):
         assert "%s=true" % var in text
+
+
+@pytest.mark.linux
+def test_qemu_privilege_drop_requires_a_real_service_user(monkeypatch):
+    import pwd
+    from types import SimpleNamespace
+    from firmae import qemu
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    def missing(name):
+        raise KeyError(name)
+    monkeypatch.setattr(pwd, "getpwnam", missing)
+    with pytest.raises(qemu.QemuError, match="Missing"):
+        qemu.drop_guest_privileges(["qemu-system-arm"])
+    for uid, gid in ((0, 100), (100, 0), (100, 101)):
+        monkeypatch.setattr(pwd, "getpwnam", lambda name: SimpleNamespace(pw_uid=uid, pw_gid=gid))
+        if not uid or not gid:
+            with pytest.raises(qemu.QemuError, match="privileged"):
+                qemu.drop_guest_privileges(["qemu-system-arm"])
+            continue
+        args = qemu.drop_guest_privileges(["qemu-system-arm", "-S"])
+        assert args[:5] == ["/usr/bin/setpriv", "--no-new-privs", "--", "qemu-system-arm", "-S"]
+        assert args[5:8] == ["-runas", "firmae-qemu", "-sandbox"]
+        assert "spawn=deny" in args[-1]

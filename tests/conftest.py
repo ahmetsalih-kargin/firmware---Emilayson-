@@ -85,7 +85,7 @@ case "$op" in
       grep -vxF -- "$line" "$IPT_STATE" > "$IPT_STATE.new"; mv "$IPT_STATE.new" "$IPT_STATE"; exit 0;;
   -L) chain=$1
       grep "^$tool $chain " "$IPT_STATE" 2>/dev/null | while read -r _ _ rest; do
-        tag=$(echo "$rest" | sed -n 's/.*--comment \(firmae:[0-9]*\).*/\1/p')
+        tag=$(echo "$rest" | sed -n 's/.*--comment \(firmae:[0-9a-f]*\).*/\1/p')
         echo "   ${IPT_DROPPED:-7}      420 DROP       0    --  tap+ *       0.0.0.0/0  0.0.0.0/0  ctstate NEW /* $tag */"
       done; exit 0;;
 esac

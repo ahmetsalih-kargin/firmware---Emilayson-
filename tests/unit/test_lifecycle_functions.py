@@ -358,7 +358,9 @@ def test_release_emulation_frees_everything_of_one_image(repo_root, tmp_path, fa
     stub(bindir, "mountpoint", rec + "; exit 0")
     stub(bindir, "umount", rec)
     stub(bindir, "losetup", rec + '; [ "$1" = -j ] && echo "/dev/loop5: []: (%s)" && echo "/dev/loop6: []: (%s)"' % (img, img))
-    stub(bindir, "ip", rec + '; [ "$1" = -o ] && printf "%s\\n" "4: tap1_0: <UP>" "5: tap1_0.2@tap1_0: <UP>" "6: tap11_0: <UP>" "7: eth0: <UP>"')
+    import hashlib
+    prefix = "f" + hashlib.sha256(f"{root.resolve()}/1".encode()).hexdigest()[:8]
+    stub(bindir, "ip", rec + f'; [ "$1" = -o ] && printf "%s\\n" "4: {prefix}0: <UP>" "5: {prefix}0.2@{prefix}0: <UP>" "6: tap11_0: <UP>" "7: eth0: <UP>"')
     stub(bindir, "rm", rec)
     for fw in ("iptables", "ip6tables"):          # release_emulation also removes firewall rules
         stub(bindir, fw, "exit 1")
@@ -381,8 +383,8 @@ def test_release_emulation_frees_everything_of_one_image(repo_root, tmp_path, fa
         "losetup -d /dev/loop5",
         "losetup -d /dev/loop6",
         "ip -o link show",
-        "ip link delete tap1_0.2",
-        "ip link delete tap1_0",
+        f"ip link delete {prefix}0.2",
+        f"ip link delete {prefix}0",
         "rm -f %s/scratch/1/run/*.sock /tmp/qemu.1 /tmp/qemu.1.S1" % root,
     ]
 
@@ -717,3 +719,13 @@ def test_release_without_a_registry_does_nothing(repo_root, tmp_path):
     stub(bindir, "losetup", 'echo "losetup $*" >> %s' % log)
     res = cfg(repo_root, pre + "release_container_loops; echo rc=$?", env=env, extra_path=bindir)
     assert res.stdout.strip() == "rc=0" and logged(log) == []
+
+
+@pytest.mark.parametrize("minor", ["9999", "", "*", "0;true", "1/2", "0001"])
+def test_container_only_uses_its_assigned_loop(repo_root, tmp_path, minor):
+    pre, env, bindir, log, img = node_env(tmp_path)
+    attach_stubs(bindir, log)
+    env["FIRMAE_LOOP_MINOR"] = minor
+    res = cfg(repo_root, pre + '_attach_partition_loop "%s"; echo rc=$?' % img, env=env, extra_path=bindir)
+    assert res.stdout.split() == (["/dev/loop9999", "rc=0"] if minor == "9999" else ["rc=1"])
+    assert not any("--find" in line for line in logged(log))

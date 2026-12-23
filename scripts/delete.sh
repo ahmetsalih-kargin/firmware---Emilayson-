@@ -49,17 +49,8 @@ if [ -e "${IMAGE}" ]; then
     done
 fi
 
-# TAP devices are named tap<IID>_<n>, VLANs tap<IID>_<n>.<vlan>; delete the
-# VLANs first. (The old loop `for i in 0 .. 4` iterated over "0", "..", "4".)
-echo "In case the network is configured, reconfigure it now ..."
-IFACES=`ip -o link show | awk -F': ' '{print $2}' | cut -d@ -f1 | grep -E "^tap${IID}_[0-9]+(\.[0-9]+)?$" || true`
-for IFACE in `echo "${IFACES}" | grep '\.' || true` `echo "${IFACES}" | grep -v '\.' || true`; do
-    echo "deleting ${IFACE}"
-    sudo ip link delete "${IFACE}" || true
-done
-
-# firewall rules that isolate the guest (see isolate_guest_network in firmae.config)
-sudo bash -c 'source ./firmae.config && unisolate_guest_network "$1"' _ ${IID} || true
+# Reuse the same per-installation identifiers and deletion order as cleanup.
+sudo bash -c 'source ./firmae.config && remove_taps "$1" && unisolate_guest_network "$1"' _ "$IID" || exit 1
 
 #Cleanup database:
 echo "Remove the database entries ..."

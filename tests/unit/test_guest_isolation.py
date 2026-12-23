@@ -3,6 +3,7 @@ firewall rules that keep the emulated firmware from opening connections to the
 host or being routed anywhere. iptables/ip6tables are stubs; no real firewall
 is touched."""
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -12,8 +13,8 @@ import pytest
 
 pytestmark = pytest.mark.linux
 
-INPUT = "-i tap{iid}_+ -m conntrack --ctstate NEW -m comment --comment firmae:{iid} -j DROP"
-FORWARD = "-i tap{iid}_+ -m comment --comment firmae:{iid} -j DROP"
+INPUT = "-i {iid}+ -m conntrack --ctstate NEW -m comment --comment firmae:{iid} -j DROP"
+FORWARD = "-i {iid}+ -m comment --comment firmae:{iid} -j DROP"
 
 
 @pytest.fixture
@@ -39,7 +40,8 @@ def rules(state):
     return sorted(state.read_text().splitlines())
 
 
-def expected(tool, iid):
+def expected(root, tool, iid):
+    iid = "f" + hashlib.sha256(f"{root.resolve()}/{iid}".encode()).hexdigest()[:8]
     return [tool + " INPUT " + INPUT.format(iid=iid), tool + " FORWARD " + FORWARD.format(iid=iid)]
 
 
@@ -47,7 +49,7 @@ def test_isolate_applies_two_rules_per_family_and_unisolate_removes_them(world):
     root, run, state, _ = world
     res = run("isolate_guest_network 7")
     assert res.returncode == 0, res.stderr
-    assert rules(state) == sorted(expected("iptables", 7) + expected("ip6tables", 7))
+    assert rules(state) == sorted(expected(root, "iptables", 7) + expected(root, "ip6tables", 7))
     assert (root / "scratch/7/isolation").read_text().strip() == "applied: iptables ip6tables"
 
     assert run("unisolate_guest_network 7", IPT_DROPPED="5").returncode == 0
@@ -67,7 +69,7 @@ def test_other_images_rules_are_untouched(world):
     run("isolate_guest_network 17; isolate_guest_network 7")
     assert len(rules(state)) == 8
     run("unisolate_guest_network 7")
-    assert rules(state) == sorted(expected("iptables", 17) + expected("ip6tables", 17))
+    assert rules(state) == sorted(expected(root, "iptables", 17) + expected(root, "ip6tables", 17))
 
 
 def test_unisolate_without_rules_is_a_quiet_noop(world):
@@ -80,21 +82,21 @@ def test_unisolate_without_rules_is_a_quiet_noop(world):
 def test_half_applied_set_is_rolled_back_and_reported(world):
     root, run, state, _ = world
     res = run("isolate_guest_network 7", IPT_FAIL_FORWARD="1")
-    assert res.returncode == 0                       # the emulation still runs
+    assert res.returncode != 0
     assert rules(state) == []                        # INPUT rule did not stay behind alone
     assert "NOT applied" in res.stderr
     assert (root / "scratch/7/isolation").read_text().startswith("not applied")
 
 
-def test_missing_iptables_is_loud_but_not_fatal(world, tmp_path):
+def test_missing_iptables_is_fatal(world, tmp_path):
     root, run, state, _ = world
     strict_path = "/usr/bin:/bin"
     if subprocess.run(["bash", "-c", "command -v iptables"], env={"PATH": strict_path},
                       capture_output=True).returncode == 0:
         pytest.skip("iptables lives in /usr/bin on this system")
     res = run("isolate_guest_network 7", PATH=strict_path)
-    assert res.returncode == 0
-    assert "WARNING: guest network isolation NOT applied" in res.stderr
+    assert res.returncode != 0
+    assert "Error: guest network isolation NOT applied" in res.stderr
     assert (root / "scratch/7/isolation").read_text().startswith("not applied")
 
 
@@ -112,8 +114,26 @@ def test_emulate_sh_isolates_after_the_network_and_before_qemu(repo_root):
     runtime order is checked in test_generated_run_sh.py and, against the old
     script, in test_emulate_equivalence.py."""
     out = (repo_root / "scripts" / "emulate.sh").read_text()
-    # "\nisolate_...": the cleanup function also contains "unisolate_guest_network ${IID}"
-    assert out.index("\nstart_net\n") < out.index("\nisolate_guest_network ${IID}\n") \
+    assert out.index("\nstart_net\n") < out.index('    isolate_guest_network "$IID" || exit 1') \
         < out.index('"${QEMU}" "${QEMU_ARGS[@]}" &')
     cleanup = out[out.index("cleanup () {"):out.index("trap cleanup EXIT")]
-    assert cleanup.index("        stop_net\n") < cleanup.index("unisolate_guest_network ${IID}")
+    assert cleanup.index("        stop_net\n") < cleanup.index('unisolate_guest_network "$IID"')
+
+
+def test_failed_ipv6_rolls_back_ipv4_and_refuses_to_start(world):
+    root, run, state, _ = world
+    res = run("ip6tables() { return 1; }; isolate_guest_network 7")
+    assert res.returncode != 0 and "ip6tables" in res.stderr
+    assert rules(state) == []
+    assert "ip6tables" in (root / "scratch/7/isolation").read_text()
+
+
+def test_same_iid_in_two_installations_has_distinct_rules(world, tmp_path):
+    root, run, state, _ = world
+    other = tmp_path / "second installation"
+    other.mkdir()
+    assert run('isolate_guest_network 7 && FIRMAE_DIR="$OTHER" isolate_guest_network 7',
+               OTHER=str(other)).returncode == 0
+    assert len(rules(state)) == 8
+    assert run('FIRMAE_DIR="$OTHER" unisolate_guest_network 7', OTHER=str(other)).returncode == 0
+    assert rules(state) == sorted(expected(root, "iptables", 7) + expected(root, "ip6tables", 7))

@@ -50,10 +50,30 @@ def test_check_arch_uses_inverted_return_codes(repo_root):
     assert res.stdout.split() == ["1", "0", "0"]
 
 
-def test_get_scratch_ignores_its_argument(repo_root):
-    """KNOWN BUG (firmae.config:233): get_scratch uses the global $IID, not $1."""
-    res = bash(repo_root, 'IID=7; get_scratch 3')
-    assert res.stdout.strip() == "%s/scratch/7" % repo_root
+def test_get_scratch_uses_only_its_argument(repo_root):
+    res = bash(repo_root, 'IID=7; get_scratch 3; unset IID; get_scratch 4')
+    assert res.stdout.splitlines() == [str(repo_root / "scratch" / n) for n in ("3", "4")]
+
+
+def test_cdpath_cannot_redirect_the_project_root(repo_root, tmp_path):
+    local, other = tmp_path / "app", tmp_path / "other" / "app"
+    local.mkdir()
+    other.mkdir(parents=True)
+    for name in ("run.sh", "firmae.config"):
+        shutil.copy(repo_root / name, local)
+    # A relative path without a leading ./ is subject to CDPATH lookup.
+    script = """unset FIRMAE_DOCKER
+export CDPATH="$PWD/other"
+source app/firmae.config
+echo "$FIRMAE_DIR"
+bash app/run.sh
+"""
+    stub = tmp_path / "python3"
+    stub.write_text('#!/bin/bash\necho "${PYTHONPATH%%:*}"\n')
+    stub.chmod(0o755)
+    result = subprocess.run(["bash", "-c", 'export PATH="$PWD:$PATH"\n' + script],
+                            cwd=tmp_path, text=True, capture_output=True, check=True)
+    assert result.stdout.splitlines() == [str(local), str(local)]
 
 
 def test_mipseb_kill_pattern_also_matches_mipsel(repo_root):

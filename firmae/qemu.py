@@ -209,6 +209,21 @@ def _exec(argv, env):
         raise QemuError("%s: %s" % (argv[0], e.strerror or errno.errorcode.get(e.errno, "error")))
 
 
+def drop_guest_privileges(argv):
+    """Open privileged devices at startup, then run guest code as firmae-qemu."""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return argv
+    import pwd
+    try:
+        user = pwd.getpwnam("firmae-qemu")
+    except KeyError:
+        raise QemuError("Missing firmae-qemu account; update the installation", 3)
+    if user.pw_uid <= 0 or user.pw_gid <= 0:
+        raise QemuError("Invalid privileged firmae-qemu account", 3)
+    return ["/usr/bin/setpriv", "--no-new-privs", "--"] + argv + [
+        "-runas", "firmae-qemu", "-sandbox", "on,obsolete=deny,spawn=deny,resourcecontrol=deny"]
+
+
 def run_initial(arch, iid, qemu_init, root, environ=None, execute=_exec):
     """What run.<arch>.sh did. `execute` is replaceable for tests. Requested
     QEMU limits (firmae/limits.py) wrap the argv in `systemd-run --scope`; an
@@ -226,7 +241,7 @@ def run_initial(arch, iid, qemu_init, root, environ=None, execute=_exec):
                               firmae_kernel=cfg.FIRMAE_KERNEL, firmae_etc=cfg.FIRMAE_ETC,
                               binary_dir=binary_dir_of(cfg.FIRMAE_DIR), scratch_dir=cfg.SCRATCH_DIR)
     try:
-        argv = limits.wrap(argv, "initial", iid, environ)
+        argv = limits.wrap(drop_guest_privileges(argv), "initial", iid, environ)
         # Direct wrapper calls bypass the CLI's preflight. systemd-run can
         # succeed even when a controller is not delegated to the scope.
         limits.check_environment(environ)

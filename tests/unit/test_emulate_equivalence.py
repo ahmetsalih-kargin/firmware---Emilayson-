@@ -101,6 +101,8 @@ def run(world, variant):
     background = variant.startswith("bg_")     # as firmae/check.py starts it
     if variant.startswith("fail_tunctl"):
         extra["FAIL_TUNCTL"] = variant.split(":")[1]
+        if world.data.exists():
+            extra["FAIL_TUNCTL"] = extra["FAIL_TUNCTL"].replace("tap1_", world.prefix)
     if variant == "fail_mount":
         extra["FAIL_MOUNT"] = "1"
     if variant == "cwd_scratch":
@@ -128,6 +130,9 @@ def run(world, variant):
     out, _ = p.communicate(timeout=90)
 
     def norm(text):
+        # Names differ between installations; compare the same logical NIC.
+        text = text.replace("firmae:" + world.prefix, "firmae:1")
+        text = text.replace(world.prefix, "tap1_")
         text = text.replace(str(world.root), "ROOT").replace(str(world.base), "BASE")
         text = text.replace("ppid=%d" % p.pid, "ppid=RUNSH")
         return re.sub(r"qemu start [0-9]+", "qemu start PID", text)
@@ -193,6 +198,17 @@ def test_old_run_sh_and_new_emulate_sh_do_exactly_the_same(
     finally:
         if held:
             held.close()
+    if variant == "run_debug.sh":
+        # Only the old version creates network listeners.
+        assert b["guest"]["debug.sh"] == "#!/firmadyne/sh\n"
+        assert len(a["guest"]["debug.sh"].splitlines()) == 3
+        a["guest"]["debug.sh"] = b["guest"]["debug.sh"]
+    if layout == "no_network":
+        # A guest without a TAP should not require a host firewall.
+        assert b["isolation"] is None
+        assert not any(c.startswith(("iptables ", "ip6tables ")) for c in b["calls"])
+        a["isolation"] = None
+        a["calls"] = [c for c in a["calls"] if not c.startswith(("iptables ", "ip6tables "))]
     assert b == a
     # and the scenario really exercised what it is named after
     if variant == "no_config":

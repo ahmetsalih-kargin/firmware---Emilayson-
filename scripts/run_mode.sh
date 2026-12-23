@@ -2,7 +2,7 @@
 # The terminal-bound modes of run.sh -- analyze, debug, run, boot -- unchanged
 # apart from taking their inputs as arguments (they used to be variables of the
 # enclosing script). Called by firmae/pipeline.py after the emulation is ready;
-# it stays shell because these modes are interactive (debug.py, telnet) and run
+# it stays shell because these modes are interactive (private serial console) and run
 # in the user's terminal process group, so Ctrl-C reaches them as before.
 #
 # usage: run_mode.sh <mode> <IID> <ARCH> <BRAND> <IP> <WEB_RESULT> <PING_RESULT> <PSQL_IP>
@@ -93,8 +93,7 @@ elif [ "${OPTION}" = "debug" ]; then
         # PING_RESULT means "web answered through the forward" for these
         # images; "Network unreachable" would be the wrong reason
         echo -e "[\033[31m-\033[0m] Debug mode is not supported for DHCP/user-network images:" \
-                "QEMU's user network does not forward the debug shell ports (31337-31339) or" \
-                "gdbserver, and their address 127.0.0.1 is the host. Use 'run' mode instead." >&2
+                "the recorded address belongs to the host." >&2
         exit ${EXIT_UNREACHABLE}
     fi
     if [ "${PING_RESULT}" = true ]; then
@@ -110,11 +109,13 @@ elif [ "${OPTION}" = "debug" ]; then
         check_network "${IP}" true
 
         sleep 10
-        ./debug.py "${IID}"
+        debug_rc=0
+        ./debug.py "${IID}" || debug_rc=$?
 
         sync
         stop_qemu "${IID}"
         wait_for_exit "${EMU_PID}" 30
+        exit "$debug_rc"
     else
         echo -e "[\033[31m-\033[0m] Network unreachable"
     fi

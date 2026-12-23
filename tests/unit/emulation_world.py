@@ -8,6 +8,7 @@ start, optionally its arguments and environment, and exits after
 QEMU_EXIT_AFTER seconds or when it gets SIGTERM.
 """
 
+import hashlib
 import os
 import shutil
 import signal
@@ -37,6 +38,7 @@ class World:
         self.base = base
         self.iid = iid
         self.root = base / "FirmAE"
+        self.prefix = "f" + hashlib.sha256(f"{self.root.resolve()}/{iid}".encode()).hexdigest()[:8]
         self.work = self.root / "scratch" / str(iid)
         self.image = self.work / "image"
         (self.image / "firmadyne").mkdir(parents=True)

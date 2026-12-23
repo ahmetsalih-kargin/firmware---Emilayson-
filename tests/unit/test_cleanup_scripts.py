@@ -56,8 +56,10 @@ def test_delete_sh_targets_only_its_own_image(repo_root, tmp_path, fake_system, 
     request.addfinalizer(lambda: [p.kill() or p.wait() for p in sleepers.values()])
     stub(bindir, "mountpoint", "exit 1")
     stub(bindir, "losetup", 'echo "losetup $*" >> "%s"' % log)
+    import hashlib
+    prefix = "f" + hashlib.sha256(f"{root.resolve()}/1".encode()).hexdigest()[:8]
     stub(bindir, "ip", 'printf "%%s\\n" '
-         '"5: tap1_0.2@tap1_0: <UP>" "4: tap1_0: <UP>" "6: tap11_0: <UP>" "7: tap1_1: <UP>" "8: eth0: <UP>"; '
+         f'"5: {prefix}0.2@{prefix}0: <UP>" "4: {prefix}0: <UP>" "6: tap11_0: <UP>" "7: {prefix}1: <UP>" "8: eth0: <UP>"; '
          'echo "ip $*" >> "%s"' % log)
     env = dict(os.environ, PATH="%s:%s" % (bindir, os.environ["PATH"]))
     env.pop("FIRMAE_DOCKER", None)
@@ -68,7 +70,7 @@ def test_delete_sh_targets_only_its_own_image(repo_root, tmp_path, fake_system, 
     mine = sleepers["mine"].pid
     assert [x for x in c if x.startswith("kill")] == ["kill %d" % mine, "kill -9 %d" % mine]
     deletes = [x for x in c if x.startswith("ip link delete")]
-    assert deletes == ["ip link delete tap1_0.2", "ip link delete tap1_0", "ip link delete tap1_1"]
+    assert deletes == [f"ip link delete {prefix}0.2", f"ip link delete {prefix}0", f"ip link delete {prefix}1"]
     assert "rm -f /tmp/qemu.1 /tmp/qemu.1.S1" in c
     assert any(x.startswith("psql ") and "id=1;" in x for x in c)
 
