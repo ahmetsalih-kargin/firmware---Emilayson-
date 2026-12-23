@@ -35,12 +35,14 @@ def binwalk_args():
 # limit can leave a truncated file while space is freed again soon after (-r
 # removes the carved input; tools delete temporary files), so "zero blocks
 # left" misses a full workspace. Below 1 % of its blocks or inodes, and at
-# least 1 MiB / 64 inodes on small quotas, it counts as full. On the default
-# workspace that is about 10 MiB / 2621 inodes: a firmware that leaves less
+# least 1 MiB / 64 inodes on small quotas, it counts as full; that minimum is
+# at most 10 % of the filesystem, so an empty 1 MiB quota is not already full.
+# On the default workspace that is about 10 MiB / 2621 inodes: a firmware that leaves less
 # has used over 99 % of the quota and needs a larger one anyway.
 FULL_PERCENT = 1
 FULL_MIN_BYTES = 1 << 20
 FULL_MIN_INODES = 64
+FULL_MIN_MAX_PERCENT = 10       # cap of the two minimums on tiny quotas
 QUOTA_ERRNOS = (errno.ENOSPC, errno.EDQUOT)
 QUOTA_TEXTS = tuple(os.strerror(code) for code in QUOTA_ERRNOS)
 QUOTA_HINT = ("the extraction workspace is full (no space or inodes left); raise "
@@ -55,9 +57,13 @@ def workspace_full(path):
     """True when the filesystem of `path` is out of, or nearly out of, blocks or inodes."""
     st = os.statvfs(path)
     unit = st.f_frsize or st.f_bsize or 1
-    if st.f_blocks and st.f_bavail < max(st.f_blocks * FULL_PERCENT // 100, -(-FULL_MIN_BYTES // unit)):
-        return True
-    return bool(st.f_files) and st.f_favail < max(st.f_files * FULL_PERCENT // 100, FULL_MIN_INODES)
+
+    def short(total, free, minimum):
+        minimum = min(minimum, total * FULL_MIN_MAX_PERCENT // 100)
+        return bool(total) and free < max(total * FULL_PERCENT // 100, minimum)
+
+    return (short(st.f_blocks, st.f_bavail, -(-FULL_MIN_BYTES // unit))
+            or short(st.f_files, st.f_favail, FULL_MIN_INODES))
 
 
 def is_quota_error(exc):

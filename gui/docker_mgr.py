@@ -85,10 +85,11 @@ def get_docker_status():
     image_name = "fcore:24.04" if "fcore:24.04" in fcore_images else (fcore_images[0] if fcore_images else "fcore:24.04")
 
     remaining = deadline - time.monotonic()
-    containers = list_containers(timeout=remaining) if remaining > 0 else []
+    containers, container_error = _query_containers(remaining) if remaining > 0 else ([], "")
     error = (image_error.strip() or "Docker image query failed") if rc_img else ""
     if not error and time.monotonic() >= deadline:
         error = "Docker status timeout"
+    error = error or container_error
     return {
         "cli_installed": True,
         "daemon_running": True,
@@ -103,15 +104,20 @@ def get_docker_status():
 
 def list_containers(timeout=10):
     """List containers explicitly labeled for management by FirmAE."""
+    return _query_containers(timeout)[0]
+
+
+def _query_containers(timeout):
+    """(containers, error). The error carries the exit code only, no stderr."""
     if not docker_available():
-        return []
+        return [], ""
     rc, out, _ = _run_docker(
         ["ps", "-a", "--no-trunc", "--filter", "label=" + MANAGED_CONTAINER_LABEL,
          "--format", "{{json .}}"],
         timeout=timeout,
     )
     if rc != 0:
-        return []
+        return [], "Docker container query failed (exit %d)" % rc
 
     result = []
     for line in out.splitlines():
@@ -133,7 +139,7 @@ def list_containers(timeout=10):
             "ports": str(row.get("Ports", "")),
             "created": str(row.get("CreatedAt", "")),
         })
-    return result
+    return result, ""
 
 
 def _managed_id(identifier):

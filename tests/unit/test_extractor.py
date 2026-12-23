@@ -185,6 +185,13 @@ def assert_quota_error(exc):
     (space(bavail=300, blocks=3584, files=3584), False),
     (space(favail=63, blocks=3584, files=3584), True),    # below the 64 inode floor
     (space(bavail=0, favail=0, blocks=0, files=0), False),  # a filesystem without limits
+    (space(bavail=256, favail=255, blocks=256, files=256), False),  # empty 1 MiB quota
+    (space(bavail=25, favail=25, blocks=256, files=256), False),    # 1 MiB: the minimums are 10 %
+    (space(bavail=24, favail=255, blocks=256, files=256), True),    # 1 MiB nearly out of blocks
+    (space(bavail=256, favail=24, blocks=256, files=256), True),    # 1 MiB nearly out of inodes
+    (space(bavail=3584, favail=3583, blocks=3584, files=3584), False),  # empty 14 MiB quota
+    (space(bavail=256, favail=64, blocks=3584, files=3584), False),  # 14 MiB: both minimums met
+    (space(bavail=GIB // 100, favail=GIB // 100), False),           # default: still exactly 1 %
 ])
 def test_nearly_full_workspace_stops_the_worker(ext, tmp_path, monkeypatch, free, full):
     item = worker_item(ext, tmp_path, monkeypatch)
