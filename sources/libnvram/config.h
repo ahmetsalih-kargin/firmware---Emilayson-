@@ -22,7 +22,9 @@
 #define MOUNT_POINT         "/firmadyne/libnvram/"
 #endif
 // Location of NVRAM override values that are copied into the base NVRAM implementation.
+#ifndef OVERRIDE_POINT
 #define OVERRIDE_POINT      "/firmadyne/libnvram.override/"
+#endif
 
 // Define the semantics for success and failure error codes.
 #define E_FAILURE  0

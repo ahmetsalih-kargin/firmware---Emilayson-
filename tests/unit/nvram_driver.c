@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <time.h>
 #define MOUNT_POINT "nvram/"
+#define OVERRIDE_POINT "overrides/"
 #include "../../sources/libnvram/nvram.c"
 
 int main(int argc, char **argv) {
@@ -9,6 +10,24 @@ int main(int argc, char **argv) {
     char value[301];
     init = 1;
     assert(mkdir(MOUNT_POINT, 0700) == 0);
+    assert(nvram_set_default_image() == E_SUCCESS); /* optional directory */
+    assert(mkdir(OVERRIDE_POINT, 0700) == 0);
+    assert(nvram_set_default_image() == E_SUCCESS);
+    FILE *override = fopen(OVERRIDE_POINT "key", "wb");
+    assert(override && fputs("value", override) >= 0 && fclose(override) == 0);
+    assert(mkdir(MOUNT_POINT "key", 0700) == 0);
+    assert(nvram_set_default_image() == E_FAILURE);
+    assert(rmdir(MOUNT_POINT "key") == 0);
+    assert(nvram_set_default_image() == E_SUCCESS && nvram_match("key", "value"));
+    assert(symlink("key", OVERRIDE_POINT "alias") == 0);
+    assert(nvram_set_default_image() == E_FAILURE);
+    assert(access(MOUNT_POINT "alias", F_OK) != 0);
+    assert(unlink(OVERRIDE_POINT "alias") == 0);
+    assert(unlink(MOUNT_POINT "key") == 0);
+    assert(symlink("../overrides/key", MOUNT_POINT "key") == 0);
+    assert(nvram_set_default_image() == E_FAILURE);
+    assert(unlink(MOUNT_POINT "key") == 0);
+    assert(nvram_set_default_image() == E_SUCCESS && nvram_match("key", "value"));
     assert(nvram_set("key", "") == E_SUCCESS);
     assert(nvram_getall(buf, 5) == E_SUCCESS && !memcmp(buf, "key=\0", 5));
     memset(value, 'x', sizeof(value) - 1);

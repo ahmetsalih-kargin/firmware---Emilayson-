@@ -701,12 +701,54 @@ static int nvram_set_default_builtin(void) {
     return ret;
 }
 
+/* Copy one override without a shell or wildcard expansion. Do not follow
+   links, truncate before the first read, or hide delayed write errors. */
+static int copy_override(int dirfd, const char *name) {
+    char path[KEY_PATH_SIZE], buf[1024];
+    if (!key_path(path, name)) return E_FAILURE;
+    /* Older guest libcs may not export openat. Use the same Linux syscall
+       interface as the directory iterator above. */
+    int src = syscall(SYS_openat, dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+    if (src < 0) return E_FAILURE;
+    int ret = E_FAILURE;
+    FILE *dest = NULL;
+    if (syscall(SYS_lseek, src, 0L, SEEK_CUR) < 0) goto done;
+    for (;;) {
+        ssize_t n = read(src, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) break;
+        if (!dest && !(dest = open_key(path, 1))) break;
+        if (!n) {
+            ret = E_SUCCESS;
+            break;
+        }
+        if (fwrite(buf, 1, (size_t)n, dest) != (size_t)n) break;
+    }
+done:
+    if (close(src) != 0) ret = E_FAILURE;
+    if (dest && fclose(dest) != 0) ret = E_FAILURE;
+    return ret;
+}
+
 static int nvram_set_default_image(void) {
-    PRINT_MSG("%s\n", "Copying overrides from defaults folder!");
     int semid = sem_lock();
-    system("/bin/cp "OVERRIDE_POINT"* "MOUNT_POINT);
+    if (semid < 0) return E_FAILURE;
+    int ret = E_SUCCESS;
+    struct key_dir dir = { .fd = open(OVERRIDE_POINT, O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+    if (dir.fd < 0) {
+        /* Firmware images need not provide an override directory. */
+        if (errno != ENOENT) ret = E_FAILURE;
+    } else {
+        const char *name;
+        while ((name = next_key(&dir))) {
+            if (*name == '.') continue;  /* skip hidden files as before */
+            if (!copy_override(dir.fd, name)) ret = E_FAILURE;
+        }
+        if (errno) ret = E_FAILURE;
+        if (close(dir.fd) != 0) ret = E_FAILURE;
+    }
     sem_unlock(semid);
-    return E_SUCCESS;
+    return ret;
 }
 
 static int nvram_set_default_table(const char *tbl[]) {
