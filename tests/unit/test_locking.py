@@ -21,7 +21,7 @@ import time
 
 import pytest
 
-from firmae import config
+from firmae import config, extractuser
 from firmae.errors import ExitCode
 from firmae.log import Reporter
 from firmae.pipeline import FIRMWARE_LOCK_DIR, LOCK_NAME, Pipeline
@@ -29,6 +29,20 @@ from firmae.pipeline import FIRMWARE_LOCK_DIR, LOCK_NAME, Pipeline
 from test_pipeline import IID, fw, project, run  # noqa: F401  (project is a fixture)
 
 pytestmark = pytest.mark.linux
+
+
+@pytest.fixture(autouse=True)
+def no_extract_user(monkeypatch):
+    # as root FirmAE extracts as FIRMAE_EXTRACT_USER (default firmae-extract);
+    # the stub extractor runs as whoever runs the tests, as in test_pipeline.py
+    monkeypatch.setattr(extractuser, "requested_user", lambda environ=None: "")
+
+
+def safe_mkdir(path):
+    """Create a lock directory the pipeline accepts (not group/other writable),
+    whatever the umask."""
+    path.mkdir(mode=0o755, parents=True, exist_ok=True)
+    os.chmod(str(path), 0o755)
 
 
 def recording_pipeline(project, option="check"):
@@ -54,7 +68,7 @@ def firmware_lock(project, firmware):
 def hold_locks(*paths):
     """Another process holding these locks (like a running FirmAE)."""
     for p in paths:
-        p.parent.mkdir(parents=True, exist_ok=True)
+        safe_mkdir(p.parent)
     code = ("import fcntl, os, sys, time\n"
             "for path in sys.argv[1:]:\n"
             "    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)\n"

@@ -8,17 +8,39 @@ holder dies (also on SIGKILL), so a slot can never stay taken by a dead run and
 the files are never removed or rewritten other than with the holder's pid.
 
 The pipeline takes a slot right after the firmware lock (a second run of the
-same firmware fails with BUSY at once and never waits) and gives it back after
-release_emulation, so a slot is free only once that run's QEMU, mounts, loop
-devices and TAPs are gone.
+same firmware fails with BUSY at once and never waits) and gives it back in its
+final cleanup, after release_emulation has returned. What a free slot says
+about the run that held it depends on how that run ended:
+- normal end, a failed stage, one SIGINT/SIGTERM/SIGHUP: the running stage's
+  process group is stopped first (run_with_timeout) and the slot is held until
+  release_emulation has returned, so the run's QEMU, mounts, loop devices and
+  TAPs have been torn down -- as far as release_emulation managed: its exit
+  status is not checked, the slot is given back either way.
+- release_emulation runs into pipeline.RELEASE_TIMEOUT (180 s), or a second
+  signal arrives during the cleanup: the bash running it is killed, nothing
+  waits for the commands it had started, and the slot is given back while the
+  teardown may still be going on.
+- SIGKILL of the FirmAE process (also the OOM killer): the kernel drops the
+  flock at once, but the stages run in their own sessions
+  (start_new_session=True), so a running stage and its QEMU live on and
+  nothing is released. The slot is free while they still run; only the next
+  run of the same image frees its leftovers (release_emulation at its start).
+So N bounds the runs that hold a slot, not strictly the QEMU instances alive.
 
 Caveats:
 - run/debug/boot modes hold their slot until the user quits them.
+- Waiting runs poll (every POLL seconds); there is no queue. Whichever waiter
+  looks first after a slot is freed gets it, in no particular order: with
+  FIRMAE_SLOT_TIMEOUT a run that has waited long can time out (BUSY) while
+  runs that started waiting later get slots.
 - Every concurrent run must use the same N: the slot files are shared, so with
   different values the effective limit is the larger N.
 - Only runs that use the same scratch directory count against each other;
   docker-helper.py containers and host runs (or two helpers) are not capped
   together.
+- scratch/.slots (and the firmware locks' scratch/.locks, see pipeline.py) must
+  belong to the effective uid and must not be writable by group or others
+  (unsafe_dir); otherwise the run fails instead of using it.
 
 stdlib only.
 """
@@ -86,14 +108,46 @@ def slot_names(n):
     return ["slot-%d.lock" % i for i in range(n)]
 
 
+def shown_dir(scratch_dir, name):
+    """How a directory of the scratch directory is named in a message:
+    "scratch/.slots", without the rest of the path."""
+    return os.path.join(os.path.basename(os.path.normpath(scratch_dir)), name)
+
+
+def unsafe_dir(fd, shown):
+    """None if the open directory `fd` may hold lock files; else why not, as
+    text that names it `shown`. It must belong to the effective uid and must
+    not be writable by group or others (as extractuser's base directory):
+    whoever else could write into it could remove, replace or hold the lock
+    files every run relies on. A directory this code creates always passes:
+    it is created with mode 0o755, and the umask only takes bits away. (Not
+    on a filesystem that does not keep the creator as owner, e.g. NFS with
+    root_squash, where root's new directories belong to nobody: refused.)"""
+    try:
+        st = os.fstat(fd)
+    except OSError as e:
+        return "%s cannot be checked: %s" % (shown, e)
+    euid = os.geteuid()
+    if st.st_uid != euid or st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        return ("%s is not owned by uid %d or is group/other writable (owner uid %d, mode %04o)"
+                % (shown, euid, st.st_uid, stat.S_IMODE(st.st_mode)))
+    return None
+
+
 def _open_dir(scratch_dir):
     path = os.path.join(scratch_dir, SLOT_DIR)
     try:
         os.makedirs(path, mode=0o755, exist_ok=True)
         # O_NOFOLLOW: a symlinked .slots must not make root create files elsewhere
-        return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError as e:
         raise SlotError("cannot open slot directory %s: %s" % (path, e))
+    reason = unsafe_dir(dfd, shown_dir(scratch_dir, SLOT_DIR))
+    if reason is not None:
+        os.close(dfd)
+        raise SlotError("slot directory %s; refusing to use it (fix it, or remove it while "
+                        "no FirmAE run is active)" % reason)
+    return dfd
 
 
 def _try_slot(dfd, name):

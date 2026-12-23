@@ -78,6 +78,14 @@ FIRMWARE_LOCK_DIR = ".locks"
 # the flock); a run that locked a file that was removed or replaced at that
 # moment starts over this many times before it gives up.
 LOCK_REVALIDATE_TRIES = 5
+# lockprune.py also holds the flock of a firmware lock file for a moment (while
+# it checks and removes an unused one): a run whose flock lands then would be
+# skipped as BUSY although no run has the firmware. So a busy firmware lock is
+# tried again up to BUSY_RETRIES times, BUSY_RETRY_DELAY seconds apart, before
+# BUSY is reported: a lock that another run holds all along is BUSY at most
+# BUSY_RETRIES * BUSY_RETRY_DELAY (0.1 s) later than without the retries.
+BUSY_RETRIES = 5
+BUSY_RETRY_DELAY = 0.02
 HASH_BLOCK = 1 << 20
 
 
@@ -136,10 +144,13 @@ class Pipeline:
         With dir_fd (the firmware lock, whose file lockprune.py may remove
         while it holds the flock): after our flock the name must still point
         to the file we locked. If the file was unlinked or replaced in
-        between, our flock guards nothing -- close it and lock the current file."""
+        between, our flock guards nothing -- close it and lock the current file.
+        Also only with dir_fd: a busy lock is tried again (BUSY_RETRIES, one
+        budget for the whole call) before BUSY is raised."""
         name = os.path.basename(path) if dir_fd is not None else path
+        busy_retries = BUSY_RETRIES if dir_fd is not None else 0
         for _ in range(LOCK_REVALIDATE_TRIES):
-            fd = Pipeline._flock_once(path, name, what, dir_fd)
+            fd, busy_retries = Pipeline._flock_once(path, name, what, dir_fd, busy_retries)
             try:
                 if dir_fd is None or Pipeline._still_linked(fd, path, name, dir_fd):
                     info = os.fstat(fd)
@@ -167,14 +178,25 @@ class Pipeline:
         return fd
 
     @staticmethod
-    def _flock_once(path, name, what, dir_fd):
+    def _flock_once(path, name, what, dir_fd, busy_retries=0):
+        """Open `name` and flock it without waiting. Busy: the flock (same fd)
+        is tried again up to `busy_retries` times, BUSY_RETRY_DELAY apart;
+        still busy then: BUSY. Returns (fd, busy retries left)."""
         try:
             flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
             fd = os.open(name, flags, 0o644, dir_fd=dir_fd)
         except OSError as e:
             raise FirmAEError("lock", ExitCode.INTERNAL, "cannot open lock file %s: %s" % (path, e))
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return fd, busy_retries
+                except BlockingIOError:
+                    if busy_retries <= 0:
+                        raise
+                busy_retries -= 1
+                time.sleep(BUSY_RETRY_DELAY)
         except OSError as e:
             holder = ""
             try:
@@ -188,7 +210,9 @@ class Pipeline:
                                   "(lock %s); skipping this firmware" %
                                   (what, " (pid %s)" % holder if holder.isdigit() else "", path))
             raise FirmAEError("lock", ExitCode.INTERNAL, "cannot lock %s: %s" % (path, e))
-        return fd
+        except BaseException:            # e.g. Ctrl-C during a retry's sleep
+            os.close(fd)
+            raise
 
     @staticmethod
     def _still_linked(fd, path, name, dir_fd):
@@ -204,7 +228,9 @@ class Pipeline:
     def _acquire_firmware_lock(self, infile, digest):
         """flock scratch/.locks/<md5>.lock before the first stage: a second run
         of the same firmware must not run even `extractor.py -nk` (it rewrites
-        images/<IID>.tar.gz while the first run uses it)."""
+        images/<IID>.tar.gz while the first run uses it). An existing .locks
+        that is not ours or that group/others can write is refused
+        (slots.unsafe_dir); one created here (0o755 & ~umask) always passes."""
         locks = os.path.join(self.cfg.SCRATCH_DIR, FIRMWARE_LOCK_DIR)
         path = os.path.join(locks, digest + ".lock")
         self._prune_locks(locks)
@@ -216,6 +242,11 @@ class Pipeline:
         except OSError as e:
             raise FirmAEError("lock", ExitCode.INTERNAL, "cannot open lock directory %s: %s" % (locks, e))
         try:
+            reason = slots.unsafe_dir(dfd, slots.shown_dir(self.cfg.SCRATCH_DIR, FIRMWARE_LOCK_DIR))
+            if reason is not None:
+                raise FirmAEError("lock", ExitCode.INTERNAL,
+                                  "lock directory %s; refusing to use it (fix it, or remove it "
+                                  "while no FirmAE run is active)" % reason)
             self._fw_lock_fd = self._flock(path, "firmware %s" % infile, dir_fd=dfd)
         finally:
             os.close(dfd)
@@ -243,7 +274,8 @@ class Pipeline:
         nothing): hold one of N global slots (firmae/slots.py) until the end
         of this firmware. Taken after the firmware lock -- a second run of the
         same firmware fails with BUSY at once instead of waiting -- and given
-        back in _release_lock, after release_emulation."""
+        back in _release_lock, after release_emulation (what that does and
+        does not guarantee, e.g. after a SIGKILL: firmae/slots.py)."""
         try:
             n = slots.max_parallel()
             timeout = slots.slot_timeout()

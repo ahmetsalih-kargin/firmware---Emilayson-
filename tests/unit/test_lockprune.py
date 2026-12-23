@@ -14,7 +14,7 @@ from firmae import __main__ as cli, extractuser, lockprune, slots
 from firmae.errors import ExitCode
 from firmae.pipeline import FIRMWARE_LOCK_DIR
 
-from test_locking import firmware_lock, hold_locks, recording_pipeline
+from test_locking import firmware_lock, hold_locks, recording_pipeline, safe_mkdir
 from test_pipeline import fw, project, run  # noqa: F401  (project is a fixture)
 
 pytestmark = pytest.mark.linux
@@ -47,7 +47,7 @@ def make_lock(d, name, age_days, now=NOW):
 @pytest.fixture
 def locks(tmp_path):
     d = tmp_path / FIRMWARE_LOCK_DIR
-    d.mkdir()
+    safe_mkdir(d)
     return d
 
 
@@ -212,7 +212,7 @@ def test_prune_days_unset_is_never():
 
 def _project_locks(project):
     d = project / "scratch" / FIRMWARE_LOCK_DIR
-    d.mkdir(parents=True)
+    safe_mkdir(d)
     return d
 
 
@@ -281,7 +281,7 @@ def test_cli_needs_root(project, monkeypatch, capsys):
 def test_cli_never_touches_the_slots(project, monkeypatch):
     d = _project_locks(project)
     s = project / "scratch" / slots.SLOT_DIR
-    s.mkdir()
+    safe_mkdir(s)
     (s / "slot-0.lock").write_text("")
     os.utime(str(s / "slot-0.lock"), (0, 0))
     monkeypatch.chdir(project)

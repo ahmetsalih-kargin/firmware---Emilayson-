@@ -5,6 +5,10 @@ more, while a third run creates and locks a new file under the same name:
 two runs of one firmware. So after its flock a run checks that the name still
 points to the file it locked, and starts over if not (Pipeline._flock).
 
+The pruner also holds a lock file's flock for a moment itself: a run whose
+flock lands then tries again (BUSY_RETRIES x BUSY_RETRY_DELAY) instead of
+being skipped as BUSY, while a lock another run holds stays BUSY.
+
 Here: the race forced deterministically (monkeypatch between open+flock and
 the check), and a bounded stress run with real processes -- two acquirers and
 a pruner loop -- whose mutual exclusion is checked with an O_EXCL marker."""
@@ -15,12 +19,15 @@ import os
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 
 import pytest
 
-from firmae import extractuser, pipeline
+from firmae import extractuser, lockprune, pipeline
 from firmae.errors import ExitCode, FirmAEError
-from firmae.pipeline import FIRMWARE_LOCK_DIR, LOCK_REVALIDATE_TRIES, Pipeline
+from firmae.pipeline import (BUSY_RETRIES, BUSY_RETRY_DELAY, FIRMWARE_LOCK_DIR, LOCK_REVALIDATE_TRIES,
+                             Pipeline)
 
 from test_locking import firmware_lock, recording_pipeline
 from test_pipeline import fw, project  # noqa: F401  (project is a fixture)
@@ -235,7 +242,7 @@ def test_a_run_whose_lock_file_is_replaced_holds_the_current_file(project, monke
     while its stages run, another process cannot take the current lock file."""
     firmware = fw(project)
     lock = firmware_lock(project, firmware)
-    lock.parent.mkdir(parents=True)
+    lock.parent.mkdir(parents=True, mode=0o755)     # .locks: never group/other writable
     lock.write_text("")
     real = fcntl.flock
     hit = []
@@ -261,6 +268,271 @@ def test_a_run_whose_lock_file_is_replaced_holds_the_current_file(project, monke
     assert pipe.run_firmware(firmware) == ExitCode.OK
     assert hit == [1]
     assert (project / "lockstate").read_text() == "held\n"
+
+
+# ------------------------------------------------- the pruner holding a lock for a moment
+
+class Clock:
+    """pipeline.time stand-in: records the retry sleeps instead of sleeping;
+    on_sleep(n) runs at the n-th one (e.g. the pruner lets go meanwhile)."""
+
+    def __init__(self, on_sleep=None):
+        self.sleeps = []
+        self.on_sleep = on_sleep
+
+    def sleep(self, s):
+        self.sleeps.append(s)
+        if self.on_sleep is not None:
+            self.on_sleep(len(self.sleeps))
+
+    monotonic = staticmethod(time.monotonic)
+
+
+def take(path, pid=None):
+    """flock `path` through an open file description of its own -- the
+    pruner (pid None: it writes nothing) or another run (pid: what a run writes)."""
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if pid is not None:
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, b"%d\n" % pid, 0)
+    return fd
+
+
+def busy_message(path):
+    return ("firmware x is being processed by another FirmAE run (pid 4242) (lock %s); "
+            "skipping this firmware" % path)
+
+
+def test_the_retry_budget_is_small():
+    assert BUSY_RETRIES >= 1 and BUSY_RETRY_DELAY > 0
+    assert BUSY_RETRIES * BUSY_RETRY_DELAY <= 0.1 + 1e-9      # added latency of a real BUSY
+
+
+def test_a_lock_the_pruner_keeps_is_taken_after_it_lets_go(lockdir, monkeypatch):
+    """The pruner looked at the file and kept it (too young): the run gets it."""
+    d, dfd = lockdir
+    path = d / NAME
+    path.write_text("1234\n")                                # the pid of an earlier run
+    pruner = take(path)
+    clock = Clock(on_sleep=lambda n: n == 1 and os.close(pruner))
+    monkeypatch.setattr(pipeline, "time", clock)
+    fd = Pipeline._flock(str(path), "firmware x", dir_fd=dfd)
+    try:
+        assert clock.sleeps == [BUSY_RETRY_DELAY]
+        assert held_by_someone(path) and path.read_text() == "%d\n" % os.getpid()
+    finally:
+        os.close(fd)
+
+
+def test_a_lock_the_pruner_removes_is_created_and_taken_again(lockdir, monkeypatch):
+    """The pruner removed the file while it held it: the run's retried flock
+    lands on the removed file, the recheck sees that and locks a new one."""
+    d, dfd = lockdir
+    path = d / NAME
+    path.write_text("1234\n")
+    old = os.open(str(path), os.O_RDONLY)    # keeps the old inode (and its number) taken
+    pruner = take(path)
+
+    def lets_go(n):
+        if n == 1:
+            os.unlink(str(path))                             # as lockprune: unlink, then close
+            os.close(pruner)
+    clock = Clock(on_sleep=lets_go)
+    monkeypatch.setattr(pipeline, "time", clock)
+    before = open_fds()
+    fd = Pipeline._flock(str(path), "firmware x", dir_fd=dfd)
+    try:
+        assert clock.sleeps == [BUSY_RETRY_DELAY]
+        assert os.fstat(old).st_nlink == 0                   # the old file is gone ...
+        assert os.fstat(fd).st_ino == path.stat().st_ino != os.fstat(old).st_ino   # ... we hold the new
+        assert held_by_someone(path)
+        assert open_fds() == before                          # ours open, the pruner's closed
+    finally:
+        os.close(fd)
+        os.close(old)
+
+
+def pruner_in_a_thread(monkeypatch, locks):
+    """The real lockprune.prune(locks, 0) in a thread, stopped right after its
+    flock of a file until release is set."""
+    holding, release = threading.Event(), threading.Event()
+    real = fcntl.flock
+
+    class HoldingFcntl:
+        LOCK_EX, LOCK_NB = fcntl.LOCK_EX, fcntl.LOCK_NB
+
+        @staticmethod
+        def flock(fd, op):
+            r = real(fd, op)
+            holding.set()
+            release.wait(10)
+            return r
+    monkeypatch.setattr(lockprune, "fcntl", HoldingFcntl)
+    result = {}
+    t = threading.Thread(target=lambda: result.setdefault("pruned", lockprune.prune(str(locks), 0)))
+    t.start()
+    assert holding.wait(10)
+    return t, release, result
+
+
+def test_a_run_meeting_the_real_pruner_is_not_busy(lockdir, monkeypatch):
+    d, dfd = lockdir
+    path = d / NAME
+    path.write_text("1234\n")
+    old = os.open(str(path), os.O_RDONLY)    # keeps the old inode (and its number) taken
+    t, release, result = pruner_in_a_thread(monkeypatch, d)
+    try:
+        def lets_go(n):
+            if n == 1:
+                release.set()
+                t.join(10)
+        clock = Clock(on_sleep=lets_go)
+        monkeypatch.setattr(pipeline, "time", clock)
+        fd = Pipeline._flock(str(path), "firmware x", dir_fd=dfd)
+    finally:
+        release.set()
+        t.join(10)
+    try:
+        assert result["pruned"] == (1, 1)                    # the pruner did remove the old file
+        assert os.fstat(old).st_nlink == 0
+        assert clock.sleeps == [BUSY_RETRY_DELAY]
+        assert os.fstat(fd).st_ino == path.stat().st_ino != os.fstat(old).st_ino
+        assert path.read_text() == "%d\n" % os.getpid()
+    finally:
+        os.close(fd)
+        os.close(old)
+
+
+def test_without_retries_the_pruner_made_a_run_busy(lockdir, monkeypatch):
+    """Control: the same meeting with the retries switched off is the old
+    spurious BUSY, naming the pid of whatever run used the file last."""
+    d, dfd = lockdir
+    path = d / NAME
+    path.write_text("1234\n")
+    monkeypatch.setattr(pipeline, "BUSY_RETRIES", 0)
+    t, release, _ = pruner_in_a_thread(monkeypatch, d)
+    try:
+        with pytest.raises(FirmAEError) as e:
+            Pipeline._flock(str(path), "firmware x", dir_fd=dfd)
+    finally:
+        release.set()
+        t.join(10)
+    assert e.value.code == ExitCode.BUSY and "(pid 1234)" in e.value.message
+
+
+def test_a_lock_another_run_holds_is_still_busy(lockdir, monkeypatch):
+    d, dfd = lockdir
+    path = d / NAME
+    other = take(path, pid=4242)
+    clock = Clock()
+    monkeypatch.setattr(pipeline, "time", clock)
+    before = open_fds()
+    try:
+        with pytest.raises(FirmAEError) as e:
+            Pipeline._flock(str(path), "firmware x", dir_fd=dfd)
+        assert e.value.code == ExitCode.BUSY == 75
+        assert e.value.message == busy_message(path)       # unchanged by the retries
+        assert clock.sleeps == [BUSY_RETRY_DELAY] * BUSY_RETRIES
+        assert open_fds() == before
+        assert path.read_text() == "4242\n"                  # never written by the loser
+    finally:
+        os.close(other)
+
+
+def test_a_real_busy_comes_within_the_retry_budget(lockdir):
+    """Real sleeps: BUSY after the retries, not much later."""
+    d, dfd = lockdir
+    path = d / NAME
+    other = take(path, pid=4242)
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(FirmAEError) as e:
+            Pipeline._flock(str(path), "firmware x", dir_fd=dfd)
+        took = time.monotonic() - t0
+    finally:
+        os.close(other)
+    assert e.value.code == ExitCode.BUSY
+    assert BUSY_RETRIES * BUSY_RETRY_DELAY <= took < 0.5, took    # ~0.1 s; slack for a busy host
+
+
+def test_one_retry_budget_for_the_whole_call(lockdir, monkeypatch):
+    """The pruner removes the file and a third run takes the new one: the run
+    gets a stale lock, starts over and meets a real holder -- BUSY, after no
+    more retries in total than one budget."""
+    d, dfd = lockdir
+    path = d / NAME
+    path.write_text("")
+    pruner = take(path)
+    third = []
+
+    def lets_go(n):
+        if n == 1:
+            os.unlink(str(path))
+            os.close(pruner)
+            third.append(take(path, pid=4242))
+    clock = Clock(on_sleep=lets_go)
+    monkeypatch.setattr(pipeline, "time", clock)
+    try:
+        with pytest.raises(FirmAEError) as e:
+            Pipeline._flock(str(path), "firmware x", dir_fd=dfd)
+        assert e.value.code == ExitCode.BUSY and e.value.message == busy_message(path)
+        assert clock.sleeps == [BUSY_RETRY_DELAY] * BUSY_RETRIES
+    finally:
+        for fd in third:
+            os.close(fd)
+
+
+def test_ctrl_c_during_a_retry_leaks_nothing(lockdir, monkeypatch):
+    d, dfd = lockdir
+    path = d / NAME
+    other = take(path, pid=4242)
+
+    def interrupt(n):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(pipeline, "time", Clock(on_sleep=interrupt))
+    before = open_fds()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            Pipeline._flock(str(path), "firmware x", dir_fd=dfd)
+        assert open_fds() == before
+    finally:
+        os.close(other)
+
+
+def test_the_image_lock_is_not_retried(tmp_path, monkeypatch):
+    """Only the firmware lock meets the pruner; the image lock is BUSY at once."""
+    path = tmp_path / ".firmae.lock"
+    other = take(path, pid=4242)
+    clock = Clock()
+    monkeypatch.setattr(pipeline, "time", clock)
+    try:
+        with pytest.raises(FirmAEError) as e:
+            Pipeline._flock(str(path), "image 1")
+        assert e.value.code == ExitCode.BUSY and clock.sleeps == []
+    finally:
+        os.close(other)
+
+
+def test_a_run_meeting_the_pruner_is_not_skipped(project, monkeypatch):
+    """Whole pipeline: the run's first flock of its firmware lock lands while
+    the pruner holds (and then removes) the file; the run goes on."""
+    firmware = fw(project)
+    lock = firmware_lock(project, firmware)
+    lock.parent.mkdir(parents=True, mode=0o755)
+    lock.write_text("1234\n")
+    pruner = take(lock)
+
+    def lets_go(n):
+        if n == 1:
+            os.unlink(str(lock))
+            os.close(pruner)
+    clock = Clock(on_sleep=lets_go)
+    monkeypatch.setattr(pipeline, "time", clock)
+    pipe, out, calls = recording_pipeline(project)
+    assert pipe.run_firmware(firmware) == ExitCode.OK, out.getvalue()
+    assert "is being processed by another FirmAE run" not in out.getvalue()
+    assert clock.sleeps == [BUSY_RETRY_DELAY] and "release_emulation" in calls
 
 
 # ------------------------------------------------- real processes, bounded

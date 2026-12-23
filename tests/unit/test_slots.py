@@ -7,6 +7,7 @@ test_pipeline.py; no real emulation."""
 import fcntl
 import io
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -206,7 +207,7 @@ def test_a_slot_of_a_killed_holder_is_free_at_once(tmp_path, repo_root):
             % (str(repo_root), str(tmp_path)))
     p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
     try:
-        assert p.stdout.readline().strip() == b"held"
+        assert read_until(p.stdout, b"held\n", 20) == "held\n"
         with pytest.raises(slots.SlotBusy):
             slots.acquire(str(tmp_path), 1, timeout=0)
     finally:
@@ -229,7 +230,7 @@ def test_a_symlinked_slot_directory_is_refused(tmp_path):
 
 def test_a_symlinked_slot_file_is_refused(tmp_path):
     d = tmp_path / slots.SLOT_DIR
-    d.mkdir()
+    d.mkdir(mode=0o755)                  # never group/other writable, whatever the umask
     target = tmp_path / "elsewhere"
     os.symlink(str(target), str(d / "slot-0.lock"))
     with pytest.raises(slots.SlotError, match="cannot open slot file slot-0.lock"):
@@ -239,7 +240,7 @@ def test_a_symlinked_slot_file_is_refused(tmp_path):
 
 def test_a_slot_file_that_is_not_a_regular_file_is_refused(tmp_path):
     d = tmp_path / slots.SLOT_DIR
-    d.mkdir()
+    d.mkdir(mode=0o755)
     os.mkfifo(str(d / "slot-0.lock"))
     before = len(os.listdir("/proc/self/fd"))
     with pytest.raises(slots.SlotError, match="not a regular file"):
@@ -250,7 +251,7 @@ def test_a_slot_file_that_is_not_a_regular_file_is_refused(tmp_path):
 def test_a_hard_linked_slot_file_is_neither_used_nor_truncated(tmp_path):
     """Whoever could write into .slots must not make root truncate another file."""
     d = tmp_path / slots.SLOT_DIR
-    d.mkdir()
+    d.mkdir(mode=0o755)
     precious = tmp_path / "precious"
     precious.write_text("keep me\n")
     os.link(str(precious), str(d / "slot-0.lock"))
@@ -441,9 +442,20 @@ def test_a_symlinked_slot_directory_fails_the_run_before_any_stage(project, monk
 
 # ---------------------------------------------------------------- command line
 
+class _RootOs(types.ModuleType):
+    """`os` for the CLI module only, with geteuid() == 0: just its privilege
+    check is passed. The pipeline (stubs, lock and slot directory owners)
+    keeps the real uid."""
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+
 def _as_root(monkeypatch, project):
     monkeypatch.chdir(project)
-    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    fake = _RootOs("os")
+    fake.geteuid = lambda: 0
+    monkeypatch.setattr(cli, "os", fake)
 
 
 @pytest.fixture
@@ -518,19 +530,36 @@ def test_cli_does_not_check_resource_limits_without_root(project, monkeypatch, l
 CHILD = textwrap.dedent("""\
     import os, sys, types
     sys.path.insert(0, sys.argv[1])
-    try:
-        import firmae.limits
-    except ImportError:                  # firmae/limits.py not there yet: a no-op stand-in
-        m = types.ModuleType("firmae.limits")
-        m.LimitsError = type("LimitsError", (Exception,), {})
-        m.check_environment = lambda environ: None
-        sys.modules["firmae.limits"] = m
     from firmae import __main__ as cli
     if os.geteuid() != 0:
-        os.geteuid = lambda: 0           # only the CLI's privilege check; the stubs run as this user
+        # only the CLI's privilege check; the stubs and the lock/slot directory
+        # owner checks see the real uid
+        class RootOs(types.ModuleType):
+            def __getattr__(self, name):
+                return getattr(os, name)
+        cli.os = RootOs("os")
+        cli.os.geteuid = lambda: 0
     os.chdir(sys.argv[2])
     sys.exit(cli.main(["-c", "dlink", sys.argv[3]]))
 """)
+
+
+def read_until(stream, needle, timeout):
+    """What `stream` (a child's pipe) says up to `needle`, EOF or `timeout`
+    seconds, whichever comes first: a broken child fails the test instead of
+    hanging it in a blocking readline."""
+    fd = stream.fileno()
+    data = b""
+    deadline = time.monotonic() + timeout
+    while needle not in data:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            break
+        chunk = os.read(fd, 4096)
+        if not chunk:                    # EOF: the child is gone
+            break
+        data += chunk
+    return data.decode(errors="replace")
 
 
 @pytest.mark.parametrize("sig,code", [(signal.SIGINT, ExitCode.SIGINT), (signal.SIGTERM, ExitCode.SIGTERM)])
@@ -542,21 +571,15 @@ def test_a_signal_during_the_wait_exits_cleanly(project, repo_root, monkeypatch,
         p = subprocess.Popen([sys.executable, "-c", CHILD, str(repo_root), str(project), firmware],
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
-            lines = []
-            deadline = time.monotonic() + 20
-            while time.monotonic() < deadline:
-                line = p.stdout.readline().decode(errors="replace")
-                lines.append(line)
-                if "waiting for a free slot" in line or not line:
-                    break
-            assert "waiting for a free slot (FIRMAE_MAX_PARALLEL=1)" in "".join(lines)
+            seen = read_until(p.stdout, b"waiting for a free slot (FIRMAE_MAX_PARALLEL=1)", 20)
+            assert "waiting for a free slot (FIRMAE_MAX_PARALLEL=1)" in seen, seen
             p.send_signal(sig)
             rest = p.communicate(timeout=20)[0].decode(errors="replace")
         finally:
             if p.poll() is None:
                 p.kill()
                 p.wait()
-        assert p.returncode == code, "".join(lines) + rest
+        assert p.returncode == code, seen + rest
         assert "Traceback" not in rest
         # nothing left behind: the firmware lock is free, no stage ran
         assert not is_locked(firmware_lock(project, firmware))
