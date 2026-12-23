@@ -43,7 +43,11 @@ sleep 10
 echo '[*] FirmAE web server initializer'
 echo "${BRAND}, ${TARGET}, ${IID}"
 rc=0
-if [ -n "${FIRMAE_BROWSER_USER:-}" ]; then
+if [ "${FIRMAE_CHROME_NO_SANDBOX:-}" = 1 ]; then
+    echo "Refusing unsandboxed Chrome" >&2
+    rc=1
+elif [ "${EUID}" -eq 0 ] || [ -n "${FIRMAE_BROWSER_USER:-}" ]; then
+    FIRMAE_BROWSER_USER=${FIRMAE_BROWSER_USER:-firmae-browser}
     # headless Chrome as an unprivileged user, sandbox on (SECURITY.md S11; browser_user.sh)
     source "$(dirname -- "$0")/browser_user.sh"
     trap browser_cleanup EXIT

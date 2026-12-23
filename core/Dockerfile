@@ -35,7 +35,10 @@ RUN apt-get install -y libpq-dev
 # fdisk (makeImage.sh) is a separate package that the ubuntu:24.04 base image
 # does not contain (measured: makeImage.sh failed with "/sbin/fdisk: command not found")
 RUN apt-get install -y busybox-static bash-static fakeroot git kpartx netcat-openbsd nmap python3-psycopg2 snmp uml-utilities util-linux fdisk vlan
-RUN useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin firmae-extract
+RUN for account in firmae-extract firmae-qemu firmae-browser; do \
+        useradd --system --user-group --no-create-home --home-dir /nonexistent \
+            --shell /usr/sbin/nologin "$account" || exit 1; \
+    done
 
 # binwalk 2.3.4 from the Ubuntu archive (2.3.4+dfsg1, with python3-zombie-imp
 # for Python 3.12) -- the same binwalk the Ubuntu 24.04 host-mode runs used.

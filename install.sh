@@ -96,11 +96,8 @@ pip_user install psycopg2 psycopg2-binary
 sudo apt install -y busybox-static bash-static fakeroot dmsetup kpartx netcat-openbsd nmap python3-psycopg2 snmp uml-utilities util-linux vlan iptables
 
 # BEGIN unprivileged-users
-# Extraction is always unprivileged. The separate browser account is optional.
-firmae_users=(firmae-extract)
-if [ "${FIRMAE_CREATE_USERS:-0}" = 1 ]; then
-    firmae_users+=(firmae-browser)
-fi
+# Separate the guest processes from the privileged host setup.
+firmae_users=(firmae-extract firmae-qemu firmae-browser)
 for firmae_user in "${firmae_users[@]}"; do
     if ! getent passwd "$firmae_user" >/dev/null; then
         sudo useradd --system --user-group --no-create-home --home-dir /nonexistent \

@@ -44,11 +44,11 @@ class Initializer:
         options = webdriver.ChromeOptions()
         options.binary_location = "/usr/bin/google-chrome-stable"
         options.add_argument("--headless")
-        # Chrome refuses to start as root with its sandbox on; keep the sandbox
-        # otherwise (SECURITY.md S11). FIRMAE_CHROME_NO_SANDBOX=1 forces it off.
-        if (hasattr(os, "geteuid") and os.geteuid() == 0) or \
-                os.environ.get("FIRMAE_CHROME_NO_SANDBOX") == "1":
-            options.add_argument("--no-sandbox")
+        # Refuse the unsafe configurations even for direct invocations.
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            raise SystemExit("Refusing to run Chrome as root; use the isolated browser account")
+        if os.environ.get("FIRMAE_CHROME_NO_SANDBOX") == "1":
+            raise SystemExit("Disabling Chrome's sandbox is not supported")
         # FIRMAE_BROWSER_USER (analyses/browser_user.sh): the profile lives in the
         # per-run 0700 directory of that user, not in a shared default location
         profile = os.environ.get("FIRMAE_BROWSER_PROFILE_DIR", "")

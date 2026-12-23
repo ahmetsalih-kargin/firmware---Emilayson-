@@ -127,9 +127,9 @@ def test_set_runs_only_the_initializer_through_setpriv(tree):
     assert stat.S_IMODE(os.stat(str(tree / "bbase")).st_mode) == 0o711
 
 
-def test_no_sandbox_override_is_passed_through(tree):
+def test_no_sandbox_override_is_rejected(tree):
     run_all(tree, FIRMAE_BROWSER_USER=ME.pw_name, FIRMAE_CHROME_NO_SANDBOX="1")
-    assert "FIRMAE_CHROME_NO_SANDBOX=1" in (tree / "log" / "initializer_env").read_text()
+    assert not (tree / "log" / "initializer_env").exists()
 
 
 @pytest.mark.parametrize("user, text", [("no-such-user-firmae-xyz", "no such user"),
@@ -266,12 +266,12 @@ def userns(repo_root, tmp_path, restrict=None, clone=None, **env):
 def test_userns_warning(repo_root, tmp_path):
     out = userns(repo_root, tmp_path, restrict="1")
     assert "kernel.apparmor_restrict_unprivileged_userns=1" in out
-    assert "AppArmor profile" in out and "FIRMAE_CHROME_NO_SANDBOX=1" in out
+    assert "AppArmor profile" in out and "FIRMAE_CHROME_NO_SANDBOX=1" not in out
     assert "does not change system settings" in out
     assert "unprivileged_userns_clone=0" in userns(repo_root, tmp_path, restrict="0", clone="0")
     assert userns(repo_root, tmp_path, restrict="0", clone="1") == ""
     assert userns(repo_root, tmp_path) == ""                          # no such sysctl (WSL, older kernels)
-    assert userns(repo_root, tmp_path, restrict="1", FIRMAE_CHROME_NO_SANDBOX="1") == ""
+    assert userns(repo_root, tmp_path, restrict="1", FIRMAE_CHROME_NO_SANDBOX="1") == out
 
 
 def test_userns_warning_is_printed_by_analyses_all(tree, monkeypatch):
@@ -306,17 +306,17 @@ def run_block(repo_root, tmp_path, existing="", **env):
 
 
 @pytest.mark.parametrize("env", [{}, {"FIRMAE_CREATE_USERS": "0"}])
-def test_install_creates_only_extraction_account_by_default(repo_root, tmp_path, env):
+def test_install_creates_dedicated_accounts_by_default(repo_root, tmp_path, env):
     calls = run_block(repo_root, tmp_path, **env)
-    assert len(calls) == 1 and calls[0].endswith(" firmae-extract")
+    assert [c.split()[-1] for c in calls] == ["firmae-extract", "firmae-qemu", "firmae-browser"]
 
 
-def test_install_creates_the_two_system_users_on_request(repo_root, tmp_path):
+def test_install_creates_dedicated_accounts_with_legacy_option(repo_root, tmp_path):
     calls = run_block(repo_root, tmp_path, FIRMAE_CREATE_USERS="1")
     opts = "--system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin"
-    assert calls == ["sudo useradd %s firmae-extract" % opts, "sudo useradd %s firmae-browser" % opts]
+    assert calls == ["sudo useradd %s %s" % (opts, user) for user in ("firmae-extract", "firmae-qemu", "firmae-browser")]
 
 
 def test_install_skips_existing_users(repo_root, tmp_path):
     calls = run_block(repo_root, tmp_path, existing="firmae-extract", FIRMAE_CREATE_USERS="1")
-    assert len(calls) == 1 and calls[0].endswith(" firmae-browser")
+    assert [c.split()[-1] for c in calls] == ["firmae-qemu", "firmae-browser"]

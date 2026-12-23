@@ -1,16 +1,8 @@
 #!/bin/bash
-# Sourced by analyses_all.sh when FIRMAE_BROWSER_USER is set (SECURITY.md S11):
-# the web-UI initializer (selenium + headless Chrome, rendering the untrusted
-# firmware web UI) runs as that unprivileged user instead of root, so
-# initializer.py keeps Chrome's sandbox on (it adds --no-sandbox only as root or
-# with FIRMAE_CHROME_NO_SANDBOX=1).
-#
-# Per run: a 0700 directory owned by the user below FIRMAE_BROWSER_TMP (default
-# /var/tmp/firmae-browser; root-owned, not group/other writable, not a symlink)
-# holds HOME, TMPDIR, SE_CACHE_PATH (selenium-manager) and Chrome's
-# --user-data-dir (FIRMAE_BROWSER_PROFILE_DIR); it is removed afterwards. The
-# user needs read access to analyses/ (initializer.py, chromedriver) and to the
-# Python modules (selenium); this is checked before the run.
+# Run the browser as a separate account with Chrome's sandbox enabled.
+# A private 0700 directory holds HOME, TMPDIR, SE_CACHE_PATH and the Chrome
+# profile. Its parent must be root-owned and not group/other writable.
+# The account needs read access to the initializer and Python dependencies.
 
 FIRMAE_BROWSER_TMP_DEFAULT=/var/tmp/firmae-browser
 # setpriv is taken from a fixed place, not from PATH (BROWSER_SETPRIV: tests only)
@@ -29,9 +21,6 @@ browser_userns_warning() {
     local restrict="${1:-/proc/sys/kernel/apparmor_restrict_unprivileged_userns}"
     local clone="${2:-/proc/sys/kernel/unprivileged_userns_clone}"
     local why=""
-    if [ "${FIRMAE_CHROME_NO_SANDBOX:-}" = 1 ]; then
-        return 0
-    fi
     if [ -r "$restrict" ] && [ "$(cat -- "$restrict" 2>/dev/null)" = 1 ]; then
         why="kernel.apparmor_restrict_unprivileged_userns=1"
     elif [ -r "$clone" ] && [ "$(cat -- "$clone" 2>/dev/null)" = 0 ]; then
@@ -41,10 +30,8 @@ browser_userns_warning() {
         return 0
     fi
     echo "[!] ${why}: Chrome's sandbox needs unprivileged user namespaces; Chrome may fail to start"
-    echo "    as '${FIRMAE_BROWSER_USER:-}'. FirmAE does not change system settings. Options:"
-    echo "    1) an AppArmor profile that allows 'userns' for /opt/google/chrome/chrome"
-    echo "       (see Ubuntu's apparmor 'unprivileged_userns' documentation), or"
-    echo "    2) FIRMAE_CHROME_NO_SANDBOX=1: Chrome without its sandbox, still as the unprivileged user."
+    echo "    as '${FIRMAE_BROWSER_USER:-}'. FirmAE does not change system settings."
+    echo "    Check the browser AppArmor profile for user namespace permissions."
 }
 
 browser_fail() {
@@ -128,16 +115,12 @@ browser_prepare() {
 # root's tty through /dev/tty nor push input into it with TIOCSTI) and with
 # stdin from /dev/null. stdout/stderr are the caller's (the log file).
 browser_as() {
-    local extra=()
-    if [ -n "${FIRMAE_CHROME_NO_SANDBOX:-}" ]; then
-        extra=("FIRMAE_CHROME_NO_SANDBOX=${FIRMAE_CHROME_NO_SANDBOX}")
-    fi
     "$BROWSER_SETSID" --wait \
     "$BROWSER_SETPRIV" --reuid="$BROWSER_UID" --regid="$BROWSER_GID" --init-groups --no-new-privs -- \
         env -i PATH="${PATH}" LANG="${LANG:-C.UTF-8}" HOME="$BROWSER_DIR" TMPDIR="$BROWSER_DIR/tmp" \
         USER="$FIRMAE_BROWSER_USER" LOGNAME="$FIRMAE_BROWSER_USER" \
         SE_CACHE_PATH="$BROWSER_DIR/cache" FIRMAE_BROWSER_PROFILE_DIR="$BROWSER_DIR/profile" \
-        "${extra[@]}" "$@" < /dev/null {BROWSER_LOCK_FD}<&-
+        "$@" < /dev/null {BROWSER_LOCK_FD}<&-
 }
 
 # browser_kill_user: SIGKILL every process of the (dedicated) browser user and

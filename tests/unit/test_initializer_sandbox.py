@@ -1,5 +1,4 @@
-"""analyses/initializer.py passes --no-sandbox to Chrome only when running as root
-or when FIRMAE_CHROME_NO_SANDBOX=1 (SECURITY.md S11). selenium is faked."""
+"""Chrome must never start as root or with the sandbox disabled."""
 
 import importlib
 import os
@@ -61,12 +60,13 @@ def set_euid(monkeypatch, euid):
     monkeypatch.setattr(os, "geteuid", lambda: euid, raising=False)
 
 
-def test_root_gets_no_sandbox(initializer, monkeypatch):
+def test_root_cannot_launch_chrome(initializer, monkeypatch):
     mod, cap = initializer
     monkeypatch.delenv("FIRMAE_CHROME_NO_SANDBOX", raising=False)
     set_euid(monkeypatch, 0)
-    args = run_connect(mod, cap)
-    assert "--no-sandbox" in args and "--headless" in args
+    with pytest.raises(SystemExit, match="root"):
+        run_connect(mod, cap)
+    assert "options" not in cap
 
 
 def test_non_root_keeps_the_sandbox(initializer, monkeypatch):
@@ -77,11 +77,12 @@ def test_non_root_keeps_the_sandbox(initializer, monkeypatch):
     assert "--no-sandbox" not in args and "--headless" in args
 
 
-def test_env_override_disables_the_sandbox_for_non_root(initializer, monkeypatch):
+def test_env_override_cannot_disable_sandbox(initializer, monkeypatch):
     mod, cap = initializer
     set_euid(monkeypatch, 1000)
     monkeypatch.setenv("FIRMAE_CHROME_NO_SANDBOX", "1")
-    assert "--no-sandbox" in run_connect(mod, cap)
+    with pytest.raises(SystemExit, match="sandbox"):
+        run_connect(mod, cap)
     monkeypatch.setenv("FIRMAE_CHROME_NO_SANDBOX", "0")
     assert "--no-sandbox" not in run_connect(mod, cap)
 
