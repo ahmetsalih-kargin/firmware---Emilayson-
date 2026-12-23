@@ -37,23 +37,44 @@ def daemon_has_apparmor():
     return any(isinstance(o, str) and "name=apparmor" in o for o in options)
 
 
-def apparmor_flags(daemon_apparmor, privileged, setting):
-    """Extra `docker run` flags for AppArmor. Docker's default profile
-    (docker-default) denies mount, which the narrowed container needs; on hosts
-    with AppArmor (e.g. native Ubuntu) the user has to opt in to running the
-    container unconfined (FIRMAE_DOCKER_APPARMOR=unconfined), which weakens it
-    further. --privileged is unconfined anyway."""
-    if privileged or not daemon_apparmor:
+def apparmor_flags(daemon_apparmor, setting):
+    """Docker's default AppArmor profile denies the required mount."""
+    if not daemon_apparmor:
         return []
     if setting == "unconfined":
-        logging.warning("[!] FIRMAE_DOCKER_APPARMOR=unconfined: the container runs "
-                        "without AppArmor confinement (SECURITY.md S7)")
+        logging.warning("[!] Docker AppArmor confinement disabled (SECURITY.md S7)")
         return ["--security-opt", "apparmor=unconfined"]
     raise DockerSetupError(
-        "the Docker daemon uses AppArmor, whose default container profile denies the "
-        "mount FirmAE needs inside the container. Set FIRMAE_DOCKER_APPARMOR=unconfined "
-        "to run the container without AppArmor (weaker), or FIRMAE_DOCKER_PRIVILEGED=1 "
-        "for the old --privileged mode (much weaker); see SECURITY.md S7.")
+        "Docker's default AppArmor profile blocks image mounting. "
+        "FIRMAE_DOCKER_APPARMOR=unconfined weakens isolation; see SECURITY.md S7.")
+
+
+LOOP_LABEL = "org.firmae.loop"
+# Probe on the daemon's kernel, which can differ from the client's (Desktop).
+# Only this ephemeral, networkless process gets loop-control. No host mounts.
+LOOP_PROBE = [
+    "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
+    "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+    "--device", "/dev/loop-control:rw", "--entrypoint", "/bin/sh", "fcore", "-c",
+    'losetup --find >/dev/null || exit 1; '
+    'for dev in /sys/block/loop*; do '
+    'if [ -r "$dev/dev" ] && [ ! -e "$dev/loop" ]; then cat "$dev/dev"; fi; done',
+]
+
+
+def available_loop():
+    """Exclude devices held between mounts by another FirmAE container."""
+    try:
+        used = sp.check_output(["docker", "ps", "-a", "--filter", "label=" + LOOP_LABEL,
+                                "--format", '{{.Label "org.firmae.loop"}}'], timeout=30,
+                               text=True).splitlines()
+        devices = sp.check_output(LOOP_PROBE, timeout=30, text=True).splitlines()
+    except (OSError, sp.SubprocessError) as e:
+        raise DockerSetupError("Cannot inspect free loop devices: %s" % e) from e
+    for dev in devices:
+        if re.fullmatch(r"7:(0|[1-9][0-9]{0,6})", dev) and dev[2:] not in used:
+            return dev[2:]
+    raise DockerSetupError("No unused Docker loop device available")
 
 
 HWMOCK_BUILD = "make -C sources/libhwmock install"
@@ -227,47 +248,43 @@ class docker_helper:
     def run_core(self, idx, mode, brand, firmware_path, docker_name):
         return self._run_core(idx, mode, brand, firmware_path, docker_name)[0]
 
-    # Container privileges (SECURITY.md S7). FirmAE needs, inside the container:
-    # loop devices (makeImage.sh & co. attach the image's partition with an
-    # offset and mount it, e2fsck), TAP/VLAN interfaces and iptables rules
-    # (emulate.sh) and the TUN device QEMU opens. Each entry below was found
-    # necessary by experiment (without it: mount; tunctl/iptables/QEMU TAP;
-    # losetup --find; /dev/net/tun; opening /dev/loopN fail). Everything else
-    # stays at Docker's defaults, which already include MKNOD (the loop nodes
-    # and fixImage.sh's mknod), SYS_CHROOT (makeImage.sh) and NET_RAW (ping).
-    # The /dev/loopN nodes are made on demand by add_partition (firmae.config),
-    # as the container has no udev. No kernel partitions (`--partscan`, block
-    # major 259) are used: 259 is also the major of NVMe disks, and with it the
-    # container could mknod and open the host's disk.
-    # Residual risk: `b 7:* rmw` lets the container open EVERY loop device of the
-    # Docker host (other containers' images, snaps, ...), not only its own.
+    # The host setup still needs mount and TAP privileges. Never share
+    # the host /dev tree or grant access to a whole block-device major.
     NARROW_FLAGS = (
-        "--cap-add", "SYS_ADMIN",                # mount/umount of the image (losetup works without)
-        "--cap-add", "NET_ADMIN",                # tunctl, ip link (VLAN), iptables
-        "--device", "/dev/loop-control",         # losetup --find
-        "--device", "/dev/net/tun",              # tunctl, QEMU's TAP
-        "--device-cgroup-rule", "b 7:* rmw",     # /dev/loopN (also any other loop device!)
+        "--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN",
+        "--cap-drop", "NET_BIND_SERVICE", "--cap-drop", "AUDIT_WRITE",
+        "--security-opt", "no-new-privileges", "--device", "/dev/net/tun",
     )
 
     def run_argv(self, env_args, firmware_root, docker_name):
-        """The `docker run` command line. FIRMAE_DOCKER_PRIVILEGED=1 restores
-        the old, much weaker `--privileged -v /dev:/dev` (the container can then
-        do anything the host's root can, including on every host device)."""
-        mounts = ["-v", "{}:/work/FirmAE".format(self.firmae_root),
-                  "-v", "{}:/work/firmwares".format(firmware_root)]
-        privileged = os.environ.get("FIRMAE_DOCKER_PRIVILEGED") == "1"
-        if privileged:
-            logging.warning("[!] FIRMAE_DOCKER_PRIVILEGED=1: running %s with --privileged "
-                            "and the host's /dev (SECURITY.md S7)", docker_name)
-            flags = ["-v", "/dev:/dev"] + mounts + ["--privileged=true"]
-        else:
-            flags = (mounts + list(self.NARROW_FLAGS)
-                     + apparmor_flags(self.daemon_apparmor, privileged,
-                                      os.environ.get("FIRMAE_DOCKER_APPARMOR")))
+        if os.environ.get("FIRMAE_DOCKER_PRIVILEGED") == "1":
+            raise DockerSetupError("FIRMAE_DOCKER_PRIVILEGED=1 is no longer supported")
+        security = apparmor_flags(self.daemon_apparmor, os.environ.get("FIRMAE_DOCKER_APPARMOR"))
+        limits = docker_limit_args(os.environ)
+        mounts = ["-v", self.firmae_root + ":/work/FirmAE:ro",
+                  "-v", firmware_root + ":/work/firmwares:ro"]
+        for name in ("scratch", "images"):
+            path = os.path.join(self.firmae_root, name)
+            if os.path.islink(path):
+                raise DockerSetupError("Refusing symlinked output directory: %s" % path)
+            os.makedirs(path, exist_ok=True)
+            mounts += ["-v", path + ":/work/FirmAE/" + name + ":rw"]
+        minor = available_loop()
+        device = ["--label", LOOP_LABEL + "=" + minor, "--env", "FIRMAE_LOOP_MINOR=" + minor,
+                  "--device-cgroup-rule", "b 7:" + minor + " rmw"]
         return (["docker", "run", "-dit", "--rm"] + env_args
-                + ["--label", MANAGED_CONTAINER_LABEL] + flags
-                + docker_limit_args(os.environ)
-                + ["--name", docker_name, "fcore"])
+                + ["--label", MANAGED_CONTAINER_LABEL] + mounts + list(self.NARROW_FLAGS)
+                + device + security + limits + ["--name", docker_name, "fcore"])
+
+    def start_container(self, env_args, firmware_root, docker_name):
+        # Serialize the device selection and label publication across workers.
+        import fcntl
+        lock = os.open(self.firmae_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            sp.check_output(self.run_argv(env_args, firmware_root, docker_name))
+        finally:
+            os.close(lock)
 
     # How long to wait for the extractor to register the image in the database
     IID_WAIT_SECONDS = 300
@@ -284,7 +301,7 @@ class docker_helper:
             if name in os.environ:
                 env_args += ["-e", name]
         env_args += hwmock_env_args(self.firmae_root)     # DockerSetupError: no container yet
-        sp.check_output(self.run_argv(env_args, firmware_root, docker_name))
+        self.start_container(env_args, firmware_root, docker_name)
         logging.info("[*] {} emulation start!".format(docker_name))
         time.sleep(5)
 

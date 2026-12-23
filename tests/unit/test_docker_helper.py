@@ -44,6 +44,7 @@ def dh(repo_root, tmp_path, monkeypatch):
     (tmp_path / "scratch").mkdir()
     (tmp_path / "scratch" / (EVIL + ".log")).write_text("[*] start\n\n")
     helper = mod.docker_helper(str(tmp_path))
+    monkeypatch.setattr(mod, "available_loop", lambda: "5")
     calls.clear()
     return helper, calls, tmp_path
 
@@ -53,7 +54,7 @@ def test_check_mode_passes_names_as_arguments(dh):
     helper.run_core(0, "-c", "d;link", "/fw dir/" + EVIL, "docker0_x")
     run, exe = calls[0], calls[1]
     assert run[:4] == ["docker", "run", "-dit", "--rm"]
-    assert "/fw dir:/work/firmwares" in run
+    assert "/fw dir:/work/firmwares:ro" in run
     assert exe[:4] == ["docker", "exec", "-d", "docker0_x"]
     assert exe[4:6] == ["bash", "-c"]
     script = exe[6]
@@ -412,36 +413,35 @@ def run_argv_of(dh, monkeypatch, privileged):
 
 def test_default_run_argv_is_the_narrowed_set(dh, monkeypatch):
     run, root = run_argv_of(dh, monkeypatch, None)
-    assert run == ["docker", "run", "-dit", "--rm",
-                   "--label", "org.firmae.managed=true",
-                   "-v", "%s:/work/FirmAE" % root, "-v", "/fw dir:/work/firmwares",
-                   "--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN",
-                   "--device", "/dev/loop-control", "--device", "/dev/net/tun",
-                   "--device-cgroup-rule", "b 7:* rmw",
-                   "--name", "docker0_x", "fcore"]
+    assert run[:6] == ["docker", "run", "-dit", "--rm", "--label", "org.firmae.managed=true"]
+    for path in (root + ":/work/FirmAE:ro", "/fw dir:/work/firmwares:ro",
+                 root + "/scratch:/work/FirmAE/scratch:rw", root + "/images:/work/FirmAE/images:rw"):
+        assert path in run
+    assert "no-new-privileges" in run
+    assert "org.firmae.loop=5" in run and "FIRMAE_LOOP_MINOR=5" in run
+    assert [run[i+1] for i, word in enumerate(run) if word == "--device-cgroup-rule"] == ["b 7:5 rmw"]
+    assert [run[i+1] for i, word in enumerate(run) if word == "--device"] == ["/dev/net/tun"]
+    assert {run[i+1] for i, word in enumerate(run) if word == "--cap-add"} == {"SYS_ADMIN", "NET_ADMIN"}
+    assert run[-3:] == ["--name", "docker0_x", "fcore"]
     assert not any("privileged" in a for a in run) and "/dev:/dev" not in run
     # block major 259 is also the NVMe disk: never allowed (audit finding)
     assert not any("259" in a for a in run)
 
 
 @pytest.mark.parametrize("value", ["0", "", "yes", "true"])
-def test_only_exactly_1_enables_privileged(dh, monkeypatch, value):
+def test_no_implicit_privileged_mode(dh, monkeypatch, value):
     run, _ = run_argv_of(dh, monkeypatch, value)
     assert "--privileged=true" not in run and "/dev:/dev" not in run
 
 
-def test_privileged_escape_hatch_restores_the_old_flags_exactly(dh, monkeypatch):
-    run, root = run_argv_of(dh, monkeypatch, "1")
-    assert run == ["docker", "run", "-dit", "--rm",
-                   "--label", "org.firmae.managed=true",
-                   "-v", "/dev:/dev",
-                   "-v", "%s:/work/FirmAE" % root, "-v", "/fw dir:/work/firmwares",
-                   "--privileged=true",
-                   "--name", "docker0_x", "fcore"]
+def test_privileged_mode_is_refused(dh, monkeypatch):
+    with pytest.raises(_mod(dh[0])["DockerSetupError"], match="PRIVILEGED"):
+        run_argv_of(dh, monkeypatch, "1")
+    assert not dh[1]
 
 
-@pytest.mark.parametrize("privileged", [None, "1"])
-def test_env_names_come_right_after_run_in_both_modes(dh, monkeypatch, privileged):
+@pytest.mark.parametrize("privileged", [None, "0"])
+def test_env_names_come_right_after_run(dh, monkeypatch, privileged):
     helper, calls, _ = dh
     monkeypatch.delenv("FIRMAE_DB_PASSWORD", raising=False)
     monkeypatch.delenv("FIRMAE_DOCKER_PRIVILEGED", raising=False)
@@ -454,23 +454,19 @@ def test_env_names_come_right_after_run_in_both_modes(dh, monkeypatch, privilege
 
 # ---------------------------------------------------------- AppArmor (docker-default denies mount)
 
-@pytest.mark.parametrize("daemon, privileged, setting, expected", [
-    (False, False, None, []),
-    (None, False, None, []),                                   # unknown: try without
-    (False, False, "unconfined", []),                          # nothing to opt out of
-    (True, True, None, []),                                    # --privileged is unconfined
-    (True, False, "unconfined", ["--security-opt", "apparmor=unconfined"]),
+@pytest.mark.parametrize("daemon, setting, expected", [
+    (False, None, []), (None, None, []), (False, "unconfined", []),
+    (True, "unconfined", ["--security-opt", "apparmor=unconfined"]),
 ])
-def test_apparmor_flags(dh, daemon, privileged, setting, expected):
-    mod = _mod(dh[0])
-    assert mod["apparmor_flags"](daemon, privileged, setting) == expected
+def test_apparmor_flags(dh, daemon, setting, expected):
+    assert _mod(dh[0])["apparmor_flags"](daemon, setting) == expected
 
 
 @pytest.mark.parametrize("setting", [None, "", "1", "yes", "Unconfined", "unconfined "])
 def test_apparmor_without_an_explicit_opt_in_refuses_with_a_clear_message(dh, setting):
     mod = _mod(dh[0])
     with pytest.raises(mod["DockerSetupError"]) as e:
-        mod["apparmor_flags"](True, False, setting)
+        mod["apparmor_flags"](True, setting)
     assert "FIRMAE_DOCKER_APPARMOR=unconfined" in str(e.value)
 
 
@@ -496,7 +492,7 @@ def test_daemon_has_apparmor_when_docker_fails_is_unknown(dh, monkeypatch):
     assert mod["daemon_has_apparmor"]() is None
 
 
-def test_apparmor_host_gets_the_opt_in_flag_and_privileged_ignores_it(dh, monkeypatch):
+def test_apparmor_host_cannot_override_privilege_policy(dh, monkeypatch):
     helper, calls, root = dh
     helper.daemon_apparmor = True
     for name in ("FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT", "FIRMAE_DOCKER_PRIVILEGED"):
@@ -507,8 +503,9 @@ def test_apparmor_host_gets_the_opt_in_flag_and_privileged_ignores_it(dh, monkey
     assert run[-5:] == ["--security-opt", "apparmor=unconfined", "--name", "docker0_x", "fcore"]
     calls.clear()
     monkeypatch.setenv("FIRMAE_DOCKER_PRIVILEGED", "1")
-    helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
-    assert "--security-opt" not in calls[0] and "--privileged=true" in calls[0]
+    with pytest.raises(_mod(helper)["DockerSetupError"], match="PRIVILEGED"):
+        helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
+    assert not calls
 
 
 def test_apparmor_host_without_opt_in_does_not_start_a_container(dh, monkeypatch, tmp_path):
@@ -643,13 +640,8 @@ def test_no_limit_variables_leave_the_run_argv_unchanged(dh, clean_env):
     """Golden: with everything unset the argv is exactly what it was before."""
     helper, calls, _ = dh
     helper.run_core(0, "-d", "auto", "/fw dir/x.bin", "docker0_x")
-    assert calls[0] == ["docker", "run", "-dit", "--rm",
-                        "--label", "org.firmae.managed=true",
-                        "-v", "%s:/work/FirmAE" % helper.firmae_root, "-v", "/fw dir:/work/firmwares",
-                        "--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN",
-                        "--device", "/dev/loop-control", "--device", "/dev/net/tun",
-                        "--device-cgroup-rule", "b 7:* rmw",
-                        "--name", "docker0_x", "fcore"]
+    assert calls[0] == helper.run_argv([], "/fw dir", "docker0_x")
+    assert not set(calls[0]).intersection({"--memory", "--memory-swap", "--cpus", "--pids-limit"})
 
 
 def test_docker_limits_sit_before_the_container_name(dh, clean_env):
@@ -665,12 +657,13 @@ def test_docker_limits_sit_before_the_container_name(dh, clean_env):
     assert run[:4] == ["docker", "run", "-dit", "--rm"] and all(isinstance(a, str) for a in run)
 
 
-def test_docker_limits_also_apply_in_privileged_mode(dh, clean_env):
+def test_docker_limits_cannot_enable_privileged_mode(dh, clean_env):
     helper, calls, _ = dh
     clean_env.setenv("FIRMAE_DOCKER_PRIVILEGED", "1")
     clean_env.setenv("FIRMAE_DOCKER_PIDS", "400")
-    helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
-    assert calls[0][-5:] == ["--pids-limit", "400", "--name", "docker0_x", "fcore"]
+    with pytest.raises(_mod(helper)["DockerSetupError"], match="PRIVILEGED"):
+        helper.run_core(0, "-d", "auto", "/fw/x.bin", "docker0_x")
+    assert not calls
 
 
 def test_limit_and_qemu_variables_are_never_passed_into_the_container(dh):
@@ -768,3 +761,28 @@ def _pool_size(dh, clean_env, n_firmwares, cpus, cap):
 ])
 def test_pool_size_is_min_of_cpus_firmwares_and_cap(dh, clean_env, n_fw, cpus, cap, expected):
     assert _pool_size(dh, clean_env, n_fw, cpus, cap) == [expected]
+
+
+def test_loop_probe_excludes_reserved_and_invalid_devices(repo_root, monkeypatch):
+    spec = importlib.util.spec_from_file_location("loops", repo_root / "docker-helper.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    calls = []
+    answers = iter(["5\n", "7:5\n259:1\n7:*\n7:6\n", "", "7:1 rmw\n7:05\n"])
+    def probe(args, **kwargs):
+        calls.append(args)
+        return next(answers)
+    monkeypatch.setattr(mod.sp, "check_output", probe)
+    assert mod.available_loop() == "6"
+    assert "--network" in calls[1] and "none" in calls[1] and "--cap-drop" in calls[1]
+    assert "-v" not in calls[1] and "--privileged" not in calls[1]
+    with pytest.raises(mod.DockerSetupError):
+        mod.available_loop()
+
+
+def test_symlink_output_never_mounted_read_write(dh):
+    helper, calls, root = dh
+    (root / "images").symlink_to(root / "scratch")
+    with pytest.raises(_mod(helper)["DockerSetupError"], match="symlink"):
+        helper.run_argv([], "/fw", "sample")
+    assert not calls
