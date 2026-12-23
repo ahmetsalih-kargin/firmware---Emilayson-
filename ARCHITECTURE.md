@@ -636,15 +636,15 @@ ve `scratch/IID/tmp` karşılaştırılır; fark sıfır olmalıdır.
 
 - İmaj `core/Dockerfile` ile `ubuntu:24.04` tabanından üretilir (`fcore:24.04`, 5,12 GB). İmaj tek kullanımlıktır: `PIP_BREAK_SYSTEM_PACKAGES=1`, sabit sürümlü kurulumlar (`--ignore-installed`), apt `binwalk` 2.3.4+dfsg1, sabit commit'ten (`bd864a1b…`) derlenen `sasquatch` (`-Werror` kaldırıldı, `-fcommon`, squashfs4.3 tarball'ı SHA-256 ile doğrulanır), sabit `python-lzo` 1.15 / `cstruct` 6.2 / `ubi_reader` 0.8.16 / `jefferson` 0.4.8, `fdisk`; derleme sırasında import ve duman testleri çalışır.
 - Windows/WSL: Docker Desktop'ın ilgili WSL dağıtımı için entegrasyonu açık olmalıdır (Ubuntu için açıldı; ayar dosyasının yedeği tutuldu).
-- `docker-helper.py` varsayılan olarak **daraltılmış** bayraklarla çalıştırır: `--cap-add SYS_ADMIN --cap-add NET_ADMIN --device /dev/loop-control --device /dev/net/tun --device-cgroup-rule 'b 7:* rmw'`. `--privileged` ve `-v /dev:/dev` yok; `FIRMAE_DOCKER_PRIVILEGED=1` eski bayrakları geri getirir. AppArmor etkin daemon daraltılmış modu, `FIRMAE_DOCKER_APPARMOR=unconfined` verilmedikçe reddeder (doğrulanmadı: AppArmor'lu yerel Ubuntu).
+- `docker-helper.py` konteynerdeki bağlama ve ağ kurulumuna `SYS_ADMIN` ve `NET_ADMIN` verir. `--privileged` reddedilir. Proje dizini ve firmware girdisi salt okunur, iki çıktı dizini yazılabilir bağlanır.
 - Veritabanı portu `FIRMAE_DB_PORT` ile verilir (varsayılan libpq varsayılanı/`PGPORT`).
 - Başarısız boru hattı `docker exec pgrep` ile algılanır (eskiden 2400 sn beklenirdi). `stop_core`, `docker stop` öncesinde kayıtlı loop aygıtlarını serbest bırakır (yalnızca daraltılmış modda; ayrıcalıklı modda yok).
 
 ### 12.2 Daraltılmış modda loop yönetimi
 
-`b 259:*` cihaz kuralı denetimde NVMe disklerini (259:0) konteynere açtığı için **kaldırıldı**. `--partscan` bölüm düğümleri (`/dev/loopNpM`, major 259) gerektirdiğinden daraltılmış modda kullanılmaz: imaj, `sfdisk` dökümü **katı doğrulandıktan** sonra her bölüm için `losetup --offset --sizelimit` ile bağlanır (yalnızca `b 7:*`). Bu, host'un tüm loop aygıtlarını konteynere açık bırakır (kalan risk). Ayrıcalıklı modda eski `--partscan` yolu geçerlidir.
+Ağsız ve yetenekleri kaldırılmış bir yardımcı konteyner boş loop aygıtlarını listeler. Aynı proje dizininden başlatılan işler seçim ve konteyner oluşturma sırasında ortak kilit kullanır. `org.firmae.loop` etiketli ayrılmış aygıtlar atlanır. Asıl konteynerde `FIRMAE_LOOP_MINOR` ile aygıt kuralı aynı numaraya bağlıdır. Başka bir işlem aygıtı kullanmaya başlamışsa bağlama durur. Ayrı bir ana makine işlemiyle atomik rezervasyon garantisi yoktur.
 
-### 12.3 Çıkarım kullanıcısı akışı
+### 12.3### 12.3 Çıkarım kullanıcısı akışı
 
 1. Ana süreç `FIRMAE_EXTRACT_TMP` dizinini kilitler, çıkarım hesabından kalmış süreçleri durdurur ve `worker-fs` altına boyutu ve inode sayısı sınırlı bir `tmpfs` bağlar. Girdi, geçici dosyalar, çalışan günlüğü ve çıktı bu alanı paylaşır.
 2. Çıkarıcı `setpriv --no-new-privs` ve `unshare --pid --fork --kill-child` içinde ayrıcalıksız kullanıcı olarak çalışır.

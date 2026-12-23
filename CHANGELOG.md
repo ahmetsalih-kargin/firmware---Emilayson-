@@ -6,6 +6,14 @@ All changes are relative to upstream `master` `653565b`. Step numbers refer to
 
 ## [Unreleased] — refactor/hardening
 
+### Emülasyon yetkileri, ağ yalıtımı ve NVRAM
+
+- QEMU için ayrı hesap ve seccomp, tarayıcı için zorunlu sandbox getirildi. Debug erişimi özel seri soketle sınırlandı.
+- Docker yardımcısı genel ayrıcalıklı modu reddeder ve ana konteynerde tek loop aygıtı seçer. Girdi bağlamaları salt okunurdur.
+- TAP adları ve güvenlik duvarı etiketleri kurulum diziniyle IID'ye bağlandı. IPv4 veya IPv6 koruması eksikse TAP emülasyonu başlamaz.
+- Çalışma dizini hesabında global IID ve CDPATH bağımlılıkları giderildi. NVRAM varsayılanları kopyalanamadığında hata bilgisi korunur.
+- Mevcut kurulumlarda hizmet hesaplarını, Docker imajını ve konuk disklerini güncelleyin. [Geçiş adımları](README.md#kurulu-bir-kopyayı-güncelliyorsan)
+
 ### Kaynak sınırları ve kilit yönetimi
 
 - QEMU için isteğe bağlı bellek, CPU ve görev sınırları eklendi. İlk ve son emülasyon aşamaları, doğrudan çağrıldıklarında da istenen sınırları denetler. Docker yardımcısının konteyner sınırları ayrı ayarlanır. [Kullanım örnekleri](README.md#kaynak-sınırlarını-ayarla)

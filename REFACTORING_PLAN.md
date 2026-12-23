@@ -76,10 +76,9 @@ DHCP modunda `check_emulation.sh` `scratch/<IID>/ip` dosyasına `127.0.0.1` yaza
 `scratch/<IID>/hostfwd` içindeki loopback portlarıyla erişilir). Denetim sonrası durum (çalışma ağacı, kodda doğrulandı):
 
 - **Kapatıldı:** `scripts/run_mode.sh`: `isDhcp` dosyası `true` ise analyze araç çalıştırmadan reddedilir (çıkış 60,
-  `ExitCode.ANALYSIS`; `firmae/pipeline.py` bu kodu `ExitCode`'a çevirir), debug reddedilir (çıkış 50, 31337-31339 ve gdbserver
-  portları user-net'te iletilmez), run modu yalnız eşlenen porta bakar (`scripts/hostfwd_check.sh`); TAP dalları değişmedi.
+  `ExitCode.ANALYSIS`; `firmae/pipeline.py` bu kodu `ExitCode`'a çevirir), debug reddedilir (çıkış 50), run modu yalnız eşlenen porta bakar (`scripts/hostfwd_check.sh`); TAP dalları değişmedi.
   Yalnız birim testli (`tests/unit/test_run_mode_dhcp.py`), gerçek DHCP koşusu yok.
-- **AÇIK:** `debug.py` (31337/31338/31339 ve gdbserver portları, hedef `ip` dosyası), `analyses/initializer.py`
+- **AÇIK:** `analyses/initializer.py`
   (`http://<ip>`, portsuz), `analyses/nmap.sh` + `analyses/analyses_all.sh` (`sudo nmap <hedef>`; hedef `127.0.0.1`
   ise host taranır), `analyses/fuzzer/fuzzer.py` (nmap raporunu okur) ve `util/collect_result.py` DHCP desteği olmadan
   kalıyor; `run_mode.sh` artık bunlara DHCP'de ulaşmıyor ("ret ile kapatıldı"), ama doğrudan çağrılırlarsa hâlâ
@@ -199,7 +198,7 @@ Grup 3 (2026-11-17): karar gerektirmeyen kısım uygulandı (kod + birim test; o
 |---|---|
 | 7.1 `delete.sh` psql parolası (`PGPASSWORD`), scraper `pipelines.py` parolası | TAMAM (S13) |
 | 7.2 `install.sh`: kendi dizinine `cd`, binwalk alt kabukta ve yalnızca bu çalıştırmada indirildiyse temizlenir, PostgreSQL yeniden başlatması yapılandırma düzenlemelerinden sonra (+ `systemctl start docker`), `groupadd` korumalı, `tee --append` idempotent, PEP 668 algılayıp açıklamayla `exit 1` | TAMAM (kod, statik test; gerçek kurulum koşulmadı). `set -e`/`set -u` bilerek eklenmedi |
-| 7.3 `analyses/initializer.py`: `--no-sandbox` yalnızca root veya `FIRMAE_CHROME_NO_SANDBOX=1` | TAMAM; S11 **açık** (hat root çalışıyor) |
+| 7.3 Chrome yalıtımı | Root ve sandbox kapatma reddedilir. Tarayıcı ayrı hizmet hesabında çalışır. |
 | 7.4 `requirements.txt`: `pytest` çıkarıldı, kullanım yerine göre başlıklar; başka paket değişmedi | TAMAM |
 | 7.5 `core/Dockerfile`: `apt-key` → `signed-by` keyring + `gnupg`, `chmod 755 /usr/bin/sudo` | TAMAM (kod; docker build çalıştırılmadı) |
 | 7.6 `download.sh` doğrulama mekanizması + `binaries.sha256` (`FIRMAE_VERIFY_DOWNLOADS=warn\|strict`) | TAMAM (mekanizma) |
@@ -216,7 +215,7 @@ Karar/onay bekleyenler (Faz 6.5 de ayrıca onay bekler). Grup 4'ten sonra **kala
 - chromedriver 2.38'in kaldırılması (Selenium Manager'a geçiş).
 - Kalan 73 zafiyet kaydı: ilgili paketler (scrapy, cryptography, werkzeug, paramiko, flask, future, pycryptodome; muhtemelen routersploit) FirmAE tarafından import edilmiyor; kaldırma/yükseltme kararı.
 - S9/S11 varsayılanı: opt-in'in varsayılan yapılması, aygıt düğümü/setgid/symlink mtime kaybını (ve B'nin `hw_profile` uart sonucundaki değişimi) kabul etmeyi gerektirir.
-- S7 kalan riskleri (`SYS_ADMIN` ≈ root, `b 7:*` tüm host loop aygıtları, `kill -9` sonrası loop kalıntısı, 172.17.0.1 üzerinden host servisleri); Docker `-ea`/`-ed`/`-er` ve paralel konteyner doğrulaması; AppArmor'lu yerel Ubuntu host.
+- S7 kalan riskleri (bağlama için `SYS_ADMIN`, `kill -9` sonrası loop kalıntısı, 172.17.0.1 üzerinden host servisleri); Docker `-ea`/`-ed`/`-er` ve paralel konteyner doğrulaması; AppArmor'lu yerel Ubuntu host.
 - PEP 668 (host `install.sh`): venv mi `--break-system-packages` mı kararı hâlâ açık (Docker imajında `PIP_BREAK_SYSTEM_PACKAGES=1` kullanıldı, tek kullanımlık imaj olduğu için).
 
 **Karara bağlananlar (grup 4):** hash'ler dolduruldu ve varsayılan `strict`; Python ≥ 3.10; Docker tabanı `ubuntu:24.04`; `--privileged` yerine daraltılmış mod (varsayılan).

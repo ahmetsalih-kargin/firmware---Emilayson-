@@ -1,5 +1,23 @@
 # FirmAE Güvenlik Değerlendirmesi
 
+## Güncel durum — yetki ayrımı ve ağ yalıtımı
+
+Bu bölüm `0caa4e8` sonrasındaki düzeltmeleri kapsar. Aşağıdaki tarihli kayıtlar önceki sürümler için geçerlidir.
+
+| Bulgu | Uygulanan değişiklik ve sınırı |
+| --- | --- |
+| QEMU ve root | İlk ve son aşama, root çağrısında `setpriv --no-new-privs`, QEMU `-runas firmae-qemu` ve seccomp kullanır. Eksik veya UID/GID değeri sıfır olan hesap reddedilir. Orkestrasyon, aygıtların açılması ve bağlanması hâlâ ayrıcalıklıdır. |
+| S10 | Ağ kabukları kaldırıldı. Debug istemcisi yalnızca sahibine özel dizindeki yerel seri soketi kabul eder. Bu değişiklik önceden çalışan konukları durdurmaz. |
+| S7 | Genel ayrıcalıklı Docker seçeneği kaldırıldı. Yardımcı program aygıt numarasını kısa ömürlü, ağsız bir konteynerden öğrenir. Asıl konteyner yalnızca seçilen loop aygıtı için izin alır. Proje ile girdiler salt okunurdur. Çıktı dizinleri yazılabilir. `SYS_ADMIN` ve `NET_ADMIN` gereklidir. Bu yapı güvenilmeyen konuklar için tam bir yalıtım sınırı sağlamaz. AppArmor koruması açıkça kaldırılırsa risk artar. |
+| S11 | Chrome root olarak veya sandbox kapalıyken başlatılmaz. Varsayılan root akışında tarayıcı ayrı hesaba ve geçici profile geçirilir. |
+| S8, IPv6 | TAP kullanılıyorsa her iki adres ailesinde de kurallar zorunludur. Hata halinde eklenen kurallar geri alınır ve QEMU başlatılmaz. |
+| S8, TAP adları | Kurulumun fiziksel yolu ve IID ile üretilen kısa önek arayüzlerde, kural etiketlerinde ve temizlikte ortaktır. Linux ad uzunluğu nedeniyle özet kısaltılır. Çakışma olasılığı sıfır değildir. |
+| Çalışma dizini | `get_scratch` kendi IID argümanını kullanır. |
+| Kabuk yolları | `run.sh` ve `firmae.config` proje dizinini bulurken `CDPATH` etkisini kaldırır. |
+| NVRAM | Varsayılan değerler kabuk kullanmadan kopyalanır. Başarısız okuma, yazma ve kapatma işlemleri hata döndürür. İsteğe bağlı dizin yoksa veya boşsa işlem başarılıdır. |
+
+**Geçiş.** [Kurulum adımlarını](README.md#kurulu-bir-kopyayı-güncelliyorsan) uygulayın. Eski imajlar, önceden oluşturulan betikler ve önceden kurulmuş konteynerler kendiliğinden güncellenmez.
+
 ## 10 Aralık 2026 — S9 çıkarım alanı kotası
 
 Varsayılan işlem hattı, çıkarım hesabının çalıştığı her koşu için boyutu ve inode sayısı sınırlı bir `tmpfs` bağlar. Çalışan, firmware'i okumadan önce Landlock ile dosya yazmayı çalışma alanı ve `/dev/null` ile sınırlar. Alt süreçler aynı kuralları devralır. Kota veya yazma kısıtlaması kurulamazsa işlem durur. Önceki koşunun bağlama noktası kalmışsa kilidi alan sonraki koşu FirmAE'ye ait geçici dosya sistemini ayırır.
@@ -112,7 +130,7 @@ selenium. Not: `urllib3 2.2.3` son commit'te (`653565b`) yükseltilmiş olmasın
 
 **Güncelleme (pip-audit, 2026-11-17; grup 4):** requests 2.33.0, urllib3 2.8.0 ve psycopg2 2.9.9'a yükseltildi; bu üç paket için kalan zafiyet kaydı 0. Kalan **73** kayıt FirmAE kodunun import etmediği paketlerdedir (scrapy, cryptography, werkzeug, paramiko, flask, future, pycryptodome; muhtemelen routersploit) ve değiştirilmedi. Yukarıdaki tablo 2026-11-04 tarihli OSV sorgusudur (tarihsel).
 
-## 4. Kalan / kabul edilen riskler
+## 4. Tarihsel risk kayıtları (güncel değerlendirme yukarıda)
 
 - Tam sistem emülasyonu root gerektirir; QEMU'nun kendisindeki bir guest→host kaçış açığı bu
   mimaride host root'u demektir. Azaltma: QEMU'yu güncel tutmak, ağ izolasyonu, (ileride)

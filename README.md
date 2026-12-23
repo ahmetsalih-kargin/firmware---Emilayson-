@@ -27,7 +27,7 @@ Tarayıcıda [yerel arayüzü](http://127.0.0.1:5000) aç. Panel Python standart
 Bu çatal WSL2 üzerinde Ubuntu 24.04 ve Python 3.12 ile sınandı. Tam emülasyon Linux, QEMU, PostgreSQL ve disk imajı ile ağ aygıtlarını hazırlamak için yönetici yetkisi gerektirir.
 
 1. Linux veya WSL2 içinde proje dizininde `./download.sh` çalıştır. Betik 27 çalışma zamanı dosyasını indirir ve SHA-256 özetlerini [sabitlenen değerlerle](binaries.sha256) karşılaştırır.
-2. `./install.sh` ile bağımlılıkları ve `firmae-extract` hizmet hesabını kur. Ubuntu 24.04 sistem Python’una paket kurulumunu kısıtlar. Bu amaç için ayırdığın ortamda sistem Python’una kurulumu kabul ediyorsan `PIP_BREAK_SYSTEM_PACKAGES=1 ./install.sh` kullan. Ardından `./init.sh` ile PostgreSQL’i başlat.
+2. `./install.sh` ile bağımlılıkları ve `firmae-extract`, `firmae-qemu`, `firmae-browser` hizmet hesaplarını kur. Ubuntu 24.04 sistem Python’una paket kurulumunu kısıtlar. Bu amaç için ayırdığın ortamda sistem Python’una kurulumu kabul ediyorsan `PIP_BREAK_SYSTEM_PACKAGES=1 ./install.sh` kullan. Ardından `./init.sh` ile PostgreSQL’i başlat.
 3. Firmware dosyanı panelden yükle veya `firmwares/` altına kopyala. Panelde **Check** ile açılışı denetle. Komut satırından aynı denetim için aşağıdaki örnekte marka ve dosya yolunu kendi imajına göre değiştir.
 
 ```sh
@@ -64,18 +64,29 @@ Panelde aşama çıktısını canlı izleyebilirsin. Her imajın sayısal bir ki
 
 ## Kurulu bir kopyayı güncelliyorsan
 
-Yeni konuk NVRAM kütüphanelerini kullanmak için çapraz derleyicilerin kurulu olduğu ortamda `make -C sources/libnvram guest` çalıştır ve ilgili konuk disk imajlarını yeniden oluştur. Eski Docker kurulumunda `./docker-init.sh` ile imajı yeniden derle. Eski Linux kurulumunda sistem Python’u için `python3-seccomp` paketini kur ve çıkarım hesabını kontrol et.
+Yeni konuk NVRAM kütüphanelerini kullanmak için çapraz derleyicilerin kurulu olduğu ortamda `make -C sources/libnvram guest` çalıştır ve ilgili konuk disk imajlarını yeniden oluştur. Eski Docker kurulumunda `./docker-init.sh` ile imajı yeniden derle. Eski Linux kurulumunda sistem Python’u için `python3-seccomp` paketini kur ve aşağıdaki hizmet hesaplarını kontrol et.
 
 ```sh
-getent passwd firmae-extract >/dev/null || sudo useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin firmae-extract
+for account in firmae-extract firmae-qemu firmae-browser; do
+    getent passwd "$account" >/dev/null || sudo useradd --system --user-group \
+        --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "$account"
+done
 sudo apt install python3-seccomp
 ```
 
 Varsayılan çıkarım çalışanı Linux Landlock ABI 3 veya üzerini ve kota uygulanmış bir `tmpfs` bağlayabilen bir ortamı gerektirir. Bu, Linux 6.2 veya üzeri bir çekirdek ve `/sys/kernel/security/lsm` listesinde `landlock` girdisi demektir. Ubuntu 22.04 GA (5.15), Debian 12 (6.1) ve eski WSL2 (5.15) çekirdeklerinde root olarak çıkarım `Cannot isolate extraction worker…` hatasıyla reddedilir. Girdi kopyası, geçici dosyalar ve çıkarılan arşiv aynı kotayı paylaşır. Varsayılan sınır 1024 MiB’dir. Büyük bir imaj için `FIRMAE_EXTRACT_TMP_MIB` değişkenini 1 ile 4096 arasında ayarlayabilirsin. Docker yardımcısı bu ayarı konteynere iletir. Kalıcı `images/` ve `scratch/` dizinleri ayrı disk alanı kullanır.
 
+### Güncelleme sonrası davranış
+
+- QEMU disk ve ağ hazırlığından sonra konuk kodunu `firmae-qemu` hesabıyla çalıştırır. Bu hesabın UID ve GID değerleri sıfırdan farklı olmalıdır. Ana işlem ve aygıt hazırlığı yönetici yetkisi gerektirir.
+- Debug yalnızca her imajın özel seri konsoluna bağlanır. Ağ kabukları kaldırıldı. Güncellemeden önce çalışan eski emülasyonları kapat. Eski imaj ve başlatma betiklerini yeniden oluştur.
+- TAP için hem `iptables` hem `ip6tables` kuralları kurulmalıdır. Her kurulumun TAP adları ve kuralları kendi diziniyle imaj numarasına bağlıdır. Eski isimli aygıtlar otomatik silinmez.
+- Docker yardımcısı tek bir boş loop aygıtı seçer. Proje ve firmware kaynakları salt okunur bağlanır. `scratch/` ve `images/` yazılabilir. `FIRMAE_DOCKER_PRIVILEGED=1` reddedilir.
+- Chrome için root yetkisi ve `FIRMAE_CHROME_NO_SANDBOX=1` reddedilir. Sandbox başlatılamazsa tarayıcı aşaması başarısız olur.
+
 ## Doğrulama ve teknik belgeler
 
-Docker’da D-Link DIR-868L için **Check** koşusu web servisine kadar tamamlandı. Konuk NVRAM yazma, okuma ve listeleme işlemleri ARM, MIPS big-endian ve MIPS little-endian firmware ortamlarında doğrulandı. Son NVRAM bellek ölçümü beş dakika sürdü. Daha önceki genel regresyon ve GUI testlerinin sonuçları da tarihleriyle kayıtlıdır. [Test raporu](TEST_REPORT.md)
+Önceki sürümde Docker’da D-Link DIR-868L için **Check** koşusu web servisine kadar tamamlandı. Konuk NVRAM yazma, okuma ve listeleme işlemleri ARM, MIPS big-endian ve MIPS little-endian firmware ortamlarında doğrulandı. Son NVRAM bellek ölçümü beş dakika sürdü. Daha önceki genel regresyon ve GUI testlerinin sonuçları da tarihleriyle kayıtlıdır. [Test raporu](TEST_REPORT.md)
 
 | Belge | İçerik |
 | --- | --- |

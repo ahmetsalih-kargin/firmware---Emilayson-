@@ -1,5 +1,21 @@
 # FirmAE Test Raporu
 
+## Dokuz bulgunun doğrulanması
+
+WSL üzerinde `0caa4e8` tabanına yerel değişiklikler uygulandı. Bu koşuda çalışma kopyasındaki GUI dosyaları da kapsama alındı. Ana Linux paketinde 2.924 test geçti. Yönetici yetkisi isteyen iki kota testi özel bağlama alanında, iki Scrapy testi ayrı Python ortamında geçti. Toplam **2.928 farklı test** geçti. Son GUI, yapılandırma ve NVRAM değişikliklerinden sonra ilgili testler yeniden çalıştırıldı. Tekrarlar toplama dahil edilmedi. Son kopyadaki kod ve test dosyaları çalışma diziniyle bayt düzeyinde karşılaştırıldı.
+
+| Alan | Yöntem ve sonuç |
+| --- | --- |
+| QEMU | ARM, MIPS big-endian ve MIPS little-endian için WSL ve Docker'da ağsız, duraklatılmış süreçler başlatıldı. Her mimaride üç iş parçacığında da ayrı hizmet hesabı, sıfır etkin yetki, `NoNewPrivs=1` ve seccomp filtre modu doğrulandı. WSL denemesinde hesap yalnızca özel bağlama alanında tanımlandı. |
+| Debug | Eksik, hatalı veya sembolik bağ olan soketler ve başkalarına açık dizinler reddedildi. Özel seri soket kabul edildi. Üretilen konuk başlatma dosyasında ağ dinleyicisi kalmadığı doğrulandı. |
+| Docker | Ağsız ve tek kullanımlık konteynerde seçilen loop aygıtının düğümü oluşturuldu. Ana konteynerde loop kontrol aygıtı görünmedi. Boş geçici proje ve firmware dizinleri salt okunurdu. İki çıktı dizinine yazılabildi. Ayrıcalıklı modu reddeden CLI ve GUI testleri geçti. |
+| Chrome | Taklit Selenium ile root ve sandbox kapatma istekleri reddedildi. Ayrı hesap, profil ve temizlik testleri geçti. Gerçek Chrome başlatılmadı. |
+| IPv6 ve TAP | Başarısız IPv6 kuralının IPv4 kurallarını geri aldığı ve QEMU'yu başlatmadığı test edildi. Ayrı bir Linux ağ alanında gerçek IPv4 ve IPv6 kuralları, aynı IID'li iki kopya için ayrı ayrı oluşturulup temizlendi. |
+| Çalışma dizinleri | Global IID yanlış veya tanımsızken verilen argüman kullanıldı. Dışarıdan ayarlanmış `CDPATH` proje dizinini yönlendiremedi. |
+| NVRAM | Eksik ve boş dizin, başarılı kopyalama, hatalı hedef, kaynak ve hedef bağları sınandı. ASan, LSan ve UBSan hata bildirmedi. 60 saniyeye ayarlanan testte 5.421 döngü ve dört örnek alındı. RSS 1.716 KiB, açık dosya sayısı 3 idi. Üç mimari için toplam altı kütüphane derlendi. |
+
+**Kapsam sınırı.** Yönetici yetkisi gerektiren disk ve ağ hazırlığı devam ediyor. Docker testleri yerel `fcore` imajında geçici hizmet hesabıyla yapıldı. Yeni Docker imajının baştan kurulumu, gerçek firmware ile uçtan uca çalışma ve uzun süreli bellek davranışı bu koşuda sınanmadı. [Geçiş adımları](README.md#kurulu-bir-kopyayı-güncelliyorsan) ve [kalan riskler](SECURITY.md) ayrı belgelerde yer alıyor.
+
 ## Kaynak sınırları, kilitler ve panel durum sorgusu
 
 Linux testleri WSL üzerindeki geçici kopyalarda çalıştı. Taban `278abc6` idi. Kaynak sınırı değişiklikleri ve bu turdaki düzeltmeler eklendi. Önceden düzenlenmiş `gui/runner.py`, `gui/security.py`, `gui/static/app.js` ve `gui/static/index.html` dosyalarının yerel değişiklikleri bu kopyalara alınmadı.
