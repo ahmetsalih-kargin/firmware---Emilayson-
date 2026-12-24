@@ -3,6 +3,10 @@
 #include <time.h>
 #define MOUNT_POINT "nvram/"
 #define OVERRIDE_POINT "overrides/"
+#ifdef NO_FTOK
+/* a guest libc without ftok: the weak symbol of nvram.c stays undefined */
+#define ftok ftok_missing_in_libc
+#endif
 #include "../../sources/libnvram/nvram.c"
 
 int main(int argc, char **argv) {
@@ -109,6 +113,10 @@ int main(int argc, char **argv) {
     assert(nvram_clear() == E_SUCCESS);
     assert(nvram_getall(keys, sizeof(keys)) == E_SUCCESS && !keys[0]);
     int id = sem_get();
+#ifdef NO_FTOK
+    assert(!ftok && id == -1);
+#else
     assert(id >= 0 && semctl(id, 0, IPC_RMID) == 0);
+#endif
     return 0;
 }

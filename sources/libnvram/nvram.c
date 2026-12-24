@@ -731,8 +731,9 @@ done:
 }
 
 static int nvram_set_default_image(void) {
+    /* Without a semaphore (-1, e.g. a guest libc that has no ftok) copy
+       unlocked, as every other function here does. */
     int semid = sem_lock();
-    if (semid < 0) return E_FAILURE;
     int ret = E_SUCCESS;
     struct key_dir dir = { .fd = open(OVERRIDE_POINT, O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
     if (dir.fd < 0) {

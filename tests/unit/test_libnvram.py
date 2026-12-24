@@ -8,15 +8,18 @@ import pytest
 
 
 @pytest.mark.linux
-def test_nvram_api(repo_root, tmp_path):
+@pytest.mark.parametrize("defines", [[], ["-DNO_FTOK"]], ids=["semaphore", "no_ftok"])
+def test_nvram_api(repo_root, tmp_path, defines):
+    """no_ftok: a guest libc without ftok has no semaphore (sem_lock() is always
+    -1); every function, the override directory included, works unlocked."""
     cc = shutil.which("gcc")
     if not cc:
         pytest.skip("requires gcc")
     exe = tmp_path / "nvram-test"
-    subprocess.run([cc, "-std=gnu11", "-g", "-O1", str(repo_root / "tests/unit/nvram_driver.c"),
-                    "-o", str(exe)], check=True)
+    subprocess.run([cc, "-std=gnu11", "-g", "-O1"] + defines +
+                   [str(repo_root / "tests/unit/nvram_driver.c"), "-o", str(exe)], check=True)
     env = dict(os.environ, FIRMAE_NVRAM="false")
-    seconds = int(os.environ.get("FIRMAE_TEST_NVRAM_SOAK_SECONDS", "0"))
+    seconds = 0 if defines else int(os.environ.get("FIRMAE_TEST_NVRAM_SOAK_SECONDS", "0"))
     if not seconds:
         subprocess.run([exe], cwd=tmp_path, env=env, check=True, timeout=15)
         return
