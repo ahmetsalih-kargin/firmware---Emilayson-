@@ -33,13 +33,19 @@ from .security import (
 
 MAX_LOG_LINES = 5000
 MAX_JOBS_KEPT = 50
+STOP_GRACE = 10             # seconds between SIGTERM and SIGKILL when a job is stopped
+# docker-helper.py removes its container on SIGTERM: up to STOP_GRACE_SECONDS (20)
+# polls for the pipeline, the loop device, then `docker stop` (10 s). A SIGKILL
+# before that leaves the container, its QEMU and the loop device behind.
+DOCKER_STOP_GRACE = 60
 
 # Mirror of firmae/errors.py ExitCode so GUI never breaks if firmae imports Linux-only modules
 EXIT_CODE_INFO = {
     0: ("OK", "Başarılı", "Success"),
     1: ("INTERNAL", "Beklenmeyen iç hata", "Unexpected internal error"),
     2: ("USAGE", "Geçersiz parametre kullanımı", "Invalid usage / arguments"),
-    3: ("PRIVILEGE", "Root yetkisi veya firmae.config eksik", "Root privilege or firmae.config missing"),
+    3: ("PRIVILEGE", "Root yetkisi, firmae.config veya firmae-qemu hizmet hesabı eksik",
+        "Root privilege, firmae.config or the firmae-qemu service account missing"),
     10: ("EXTRACTION", "Rootfs çıkarılamadı", "Rootfs extraction failed"),
     11: ("IMAGE_ID", "Veritabanı image ID döndürmedi", "Database returned no image ID"),
     12: ("DATABASE", "PostgreSQL veritabanına ulaşılamıyor", "PostgreSQL database unreachable"),
@@ -584,6 +590,8 @@ class JobManager:
             return False, "Job is not running"
 
         self._stopped_ids.add(job_id)
+        docker = job.runner == "docker" and job.kind == "emulation"
+        grace = DOCKER_STOP_GRACE if docker else STOP_GRACE
         job.append_line("[gui] Stop requested — sending termination signal...", stream="system")
         proc = job.process
         try:
@@ -599,9 +607,9 @@ class JobManager:
 
         def _escalate():
             try:
-                proc.wait(timeout=10)
+                proc.wait(timeout=grace)
             except subprocess.TimeoutExpired:
-                job.append_line("[gui] Process did not exit after 10s — forcing SIGKILL", stream="system")
+                job.append_line(f"[gui] Process did not exit after {grace}s — forcing SIGKILL", stream="system")
                 try:
                     if os.name == "nt":
                         proc.kill()

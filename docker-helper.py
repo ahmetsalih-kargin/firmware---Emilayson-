@@ -6,10 +6,12 @@ import subprocess as sp
 import time
 import os
 import signal
+import contextlib
 import json
 import re
 import scripts.util as util
 from firmae import MANAGED_CONTAINER_LABEL
+from scripts.procgroup import raise_on_sigterm
 import multiprocessing as mp
 import logging, coloredlogs
 coloredlogs.install(level=logging.DEBUG)
@@ -50,31 +52,72 @@ def apparmor_flags(daemon_apparmor, setting):
 
 
 LOOP_LABEL = "org.firmae.loop"
+_LOOP_MINOR_RE = re.compile(r"0|[1-9][0-9]{0,6}")
+# Prints the minor of an unbound loop device that is not reserved (argv: the
+# minors in the labels of the other FirmAE containers). The kernel adds a device
+# only when no unbound one exists, and a reserved one that is not attached yet
+# counts as unbound: when all idle devices are reserved, add one here. At most
+# one per call, numbered below LIMIT; it stays and is reused by later runs.
+# The highest number wins: the host's `losetup --find` and snapd take the lowest.
+LOOP_PROBE_SCRIPT = """
+import errno, fcntl, os, sys
+LOOP_CTL_ADD, LIMIT = 0x4C80, 4096
+reserved = set(map(int, sys.argv[1:]))
+ctl = os.open("/dev/loop-control", os.O_RDWR)    # also loads the loop module
+present, idle, shifted = set(), [], False
+for name in os.listdir("/sys/block"):
+    if not name.startswith("loop") or not name[4:].isdigit():
+        continue
+    minor = int(name[4:])
+    present.add(minor)
+    try:
+        with open("/sys/block/%s/dev" % name) as f:
+            dev = f.read().strip()
+    except OSError:
+        continue
+    if dev != "7:%d" % minor:
+        shifted = True
+    elif minor not in reserved and not os.path.exists("/sys/block/%s/loop" % name):
+        idle.append(minor)
+if idle:
+    print(max(idle))
+    sys.exit()
+if shifted:
+    sys.exit("loop.max_part is set: the minors are not the device numbers")
+for minor in range(max([n for n in present if n < LIMIT], default=-1) + 1, LIMIT):
+    if minor in reserved:
+        continue
+    try:
+        fcntl.ioctl(ctl, LOOP_CTL_ADD, minor)
+        print(minor)
+        break
+    except OSError as e:
+        if e.errno != errno.EEXIST:              # somebody else just added it
+            raise
+"""
 # Probe on the daemon's kernel, which can differ from the client's (Desktop).
 # Only this ephemeral, networkless process gets loop-control. No host mounts.
 LOOP_PROBE = [
     "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
     "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-    "--device", "/dev/loop-control:rw", "--entrypoint", "/bin/sh", "fcore", "-c",
-    'losetup --find >/dev/null || exit 1; '
-    'for dev in /sys/block/loop*; do '
-    'if [ -r "$dev/dev" ] && [ ! -e "$dev/loop" ]; then cat "$dev/dev"; fi; done',
+    "--device", "/dev/loop-control:rw", "--entrypoint", "python3", "fcore",
+    "-I", "-c", LOOP_PROBE_SCRIPT,
 ]
 
 
 def available_loop():
     """Exclude devices held between mounts by another FirmAE container."""
     try:
-        used = sp.check_output(["docker", "ps", "-a", "--filter", "label=" + LOOP_LABEL,
-                                "--format", '{{.Label "org.firmae.loop"}}'], timeout=30,
-                               text=True).splitlines()
-        devices = sp.check_output(LOOP_PROBE, timeout=30, text=True).splitlines()
+        labels = sp.check_output(["docker", "ps", "-a", "--filter", "label=" + LOOP_LABEL,
+                                  "--format", '{{.Label "org.firmae.loop"}}'], timeout=30,
+                                 text=True).splitlines()
+        used = [n for n in labels if _LOOP_MINOR_RE.fullmatch(n)]
+        minor = sp.check_output(LOOP_PROBE + used, timeout=30, text=True).strip()
     except (OSError, sp.SubprocessError) as e:
         raise DockerSetupError("Cannot inspect free loop devices: %s" % e) from e
-    for dev in devices:
-        if re.fullmatch(r"7:(0|[1-9][0-9]{0,6})", dev) and dev[2:] not in used:
-            return dev[2:]
-    raise DockerSetupError("No unused Docker loop device available")
+    if not _LOOP_MINOR_RE.fullmatch(minor) or minor in used:
+        raise DockerSetupError("No unused Docker loop device available")
+    return minor
 
 
 HWMOCK_BUILD = "make -C sources/libhwmock install"
@@ -127,6 +170,8 @@ QEMU_HOST_ONLY = ("FIRMAE_QEMU_MEM_MAX", "FIRMAE_QEMU_CPU_QUOTA", "FIRMAE_QEMU_T
 _MEMORY_RE = re.compile(r"[1-9][0-9]{0,9}[kmgKMG]?")
 _CPUS_RE = re.compile(r"[0-9]{1,3}(\.[0-9]{1,2})?")
 _PIDS_RE = re.compile(r"[1-9][0-9]{0,5}")
+_MEMORY_UNITS = {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30}
+DOCKER_MIN_MEMORY = 6 << 20      # `docker run --memory` refuses less than 6m
 
 
 def max_parallel(environ=None):
@@ -161,8 +206,13 @@ def docker_limit_args(environ=None):
         return value
 
     args = []
-    memory = get("FIRMAE_DOCKER_MEMORY", _MEMORY_RE, "a size such as 2g, 512m or 1048576")
+    memory = get("FIRMAE_DOCKER_MEMORY", _MEMORY_RE, "a size such as 2g, 512m or 6291456")
     if memory:
+        unit = _MEMORY_UNITS.get(memory[-1].lower())      # no suffix: bytes
+        size = int(memory[:-1]) * unit if unit else int(memory)
+        if size < DOCKER_MIN_MEMORY:
+            raise DockerSetupError("FIRMAE_DOCKER_MEMORY must be at least 6m "
+                                   "(Docker's minimum), not %r" % memory)
         args += ["--memory", memory, "--memory-swap", memory]
     cpus = get("FIRMAE_DOCKER_CPUS", _CPUS_RE, "a number greater than 0 such as 2 or 1.5")
     if cpus:
@@ -184,6 +234,19 @@ def refuse_host_only_limits(environ=None):
         raise DockerSetupError("%s set: FIRMAE_QEMU_* limits are host-mode only and do not "
                                "apply to containers; use FIRMAE_DOCKER_MEMORY/CPUS/PIDS "
                                "instead" % ", ".join(set_))
+
+
+@contextlib.contextmanager
+def defer_sigterm(*also):
+    """SIGTERM/SIGHUP (and `also`) stay pending until the block has ended: they must
+    not cut off the creation of a container or its cleanup. The docker commands in such
+    a block need start_new_session=True: the GUI's Stop signals our whole
+    process group, and the docker client accepts SIGTERM again by itself."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGHUP, *also})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
 
 class docker_helper:
@@ -232,7 +295,7 @@ class docker_helper:
     def stop_core(self, container_name):
         def in_container(argv, timeout):
             try:
-                return sp.run(["docker", "exec", container_name] + argv,
+                return sp.run(["docker", "exec", container_name] + argv, start_new_session=True,
                               stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=timeout).returncode
             except (OSError, sp.SubprocessError) as e:
                 logging.debug("[*] %s: %s: %s", container_name, argv[0], e)
@@ -243,15 +306,21 @@ class docker_helper:
                     break
                 time.sleep(1)
         in_container(["bash", "-c", self.RELEASE_LOOPS], 60)
-        return sp.check_output(["docker", "stop", container_name])
+        return sp.check_output(["docker", "stop", container_name], start_new_session=True)
 
     def run_core(self, idx, mode, brand, firmware_path, docker_name):
         return self._run_core(idx, mode, brand, firmware_path, docker_name)[0]
 
     # The host setup still needs mount and TAP privileges. Never share
     # the host /dev tree or grant access to a whole block-device major.
+    # SYS_PTRACE: the web check of a DHCP image accepts an answer only if `ss -p`
+    # shows that this image's QEMU owns the port. QEMU runs as firmae-qemu and is
+    # non-dumpable, so without it root cannot read /proc/<pid>/fd and every such
+    # image is reported as web=false. It reaches only the processes of the
+    # container's own PID namespace, whose root already has SYS_ADMIN; QEMU itself
+    # loses all capabilities with -runas. Never combine it with --pid=host.
     NARROW_FLAGS = (
-        "--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN",
+        "--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN", "--cap-add", "SYS_PTRACE",
         "--cap-drop", "NET_BIND_SERVICE", "--cap-drop", "AUDIT_WRITE",
         "--security-opt", "no-new-privileges", "--device", "/dev/net/tun",
     )
@@ -282,7 +351,11 @@ class docker_helper:
         lock = os.open(self.firmae_root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            sp.check_output(self.run_argv(env_args, firmware_root, docker_name))
+            argv = self.run_argv(env_args, firmware_root, docker_name)
+            # a container that is only half started would stay. Ctrl-C does not reach
+            # the client in its own session, but check_output would kill it
+            with defer_sigterm(signal.SIGINT):
+                sp.check_output(argv, start_new_session=True)
         finally:
             os.close(lock)
 
@@ -307,10 +380,19 @@ class docker_helper:
 
         t0 = time.time()
         iid = -1
-        if mode == "-d":
-            # interactive: attach the terminal
-            sp.call(["docker", "exec", "-it", docker_name, "bash", "-c",
-                     self.RUN_IN_CONTAINER, "_", mode, brand, firmware])
+        # `docker exec -t` refuses to start when stdin is not a terminal
+        tty = sys.stdin is not None and sys.stdin.isatty()
+        if mode == "-d" or (mode == "-r" and not tty):
+            # in the foreground, on the caller's terminal if there is one. Run mode
+            # without a terminal (GUI) has no use for the shell below: it would end
+            # at once, and the container with it.
+            rc = sp.call(["docker", "exec", "-it" if tty else "-i", docker_name, "bash", "-c",
+                          self.RUN_IN_CONTAINER, "_", mode, brand, firmware])
+            if mode == "-d" and rc == 130:      # ExitCode.SIGINT: Ctrl-C ends the console
+                return docker_name, True
+            if rc != 0:
+                logging.error("[-] %s: run.sh %s exited with status %s", docker_name, mode, rc)
+            return docker_name, rc == 0
         else:
             # background inside the container; output goes to scratch/<fw>.log
             sp.check_output(["docker", "exec", "-d", docker_name, "bash", "-c",
@@ -319,10 +401,11 @@ class docker_helper:
         firmware_log = os.path.join(self.firmae_root, "scratch", firmware + ".log")
 
         if mode == "-r":
-            sp.call(["docker", "exec", "-it", docker_name, "bash"])
-
-        if mode in ["-r", "-d"]:
-            return docker_name, True
+            # the status of the user's last command is not a failure of ours
+            rc = sp.call(["docker", "exec", "-it", docker_name, "bash", "-c", "bash; exit 0"])
+            if rc != 0:
+                logging.error("[-] %s: the shell ended with status %s", docker_name, rc)
+            return docker_name, rc == 0
 
         time.sleep(10)
         # the extractor registers the image in the database; wait for it
@@ -390,7 +473,10 @@ class docker_helper:
                 analyses_result = self.check_result(firmware, docker_name, brand, iid, False, since=t0)
                 time_elapsed = time.time() - t1
 
-                if analyses_result:
+                if analyses_result == "partial":
+                    logging.warning("[!] %s (%d) analysis incomplete, failed steps: %s. (%0.4fs)",
+                                    docker_name, iid, self.failed_steps(iid), time_elapsed)
+                elif analyses_result:
                     logging.info("[+] %s (%d) analysis finished. (%0.4fs)", docker_name, iid, time_elapsed)
                 else:
                     logging.error("[-] %s (%d) analysis failed. (%0.4fs)", docker_name, iid, time_elapsed)
@@ -422,8 +508,18 @@ class docker_helper:
 
         return result
 
+    def failed_steps(self, iid):
+        """The steps of analyses_all.sh that failed, as "rsf (127), nmap (1)"."""
+        try:
+            with open("{}/scratch/{}/analysis_log/steps".format(self.firmae_root, iid)) as f:
+                steps = [line.split() for line in f]
+        except OSError:
+            return "unknown"
+        return ", ".join("%s (%s)" % tuple(s) for s in steps if len(s) == 2 and s[1] != "0")
+
     def check_result(self, firmware, docker_name, brand, iid, is_emulation=True, since=None):
-        """Wait for the result file. With `since` (epoch seconds), a result
+        """Wait for the result file: True or False, or "partial" for an analysis
+        of which only some steps succeeded. With `since` (epoch seconds), a result
         file older than that belongs to a previous run and is ignored."""
         time.sleep(10) # wait until re-run
         if is_emulation:
@@ -442,18 +538,23 @@ class docker_helper:
             except OSError:
                 return None
 
+        def verdict(result):
+            if result == "partial" and not is_emulation:
+                return result
+            return result == "true"
+
         for i in range(timeout):
             time.sleep(1)
             result = read_result()
             if result is not None:
-                return result == "true"
+                return verdict(result)
             # a pipeline that failed (e.g. makeImage.sh) writes no result file:
             # do not wait out the whole timeout for it
             if i % self.PIPELINE_CHECK_SECONDS == self.PIPELINE_CHECK_SECONDS - 1 \
                     and not self.pipeline_running(docker_name):
                 result = read_result()      # it may have finished just now
                 if result is not None:
-                    return result == "true"
+                    return verdict(result)
                 logging.error("[-] %s: the pipeline ended without writing %s", docker_name, result_path)
                 return False
 
@@ -506,12 +607,22 @@ def runner(args):
         import traceback
         traceback.print_exc()
     finally:
-        # also runs on Ctrl-C so the container is not left behind
-        try:
-            dh.stop_core(docker_name)
-        except (sp.CalledProcessError, OSError) as e:
-            logging.warning("[-] %s: could not stop container: %s", docker_name, e)
+        # also runs on Ctrl-C and (run_single) SIGTERM so the container is not left behind
+        with defer_sigterm():
+            try:
+                dh.stop_core(docker_name)
+            except (sp.CalledProcessError, OSError) as e:
+                logging.warning("[-] %s: could not stop container: %s", docker_name, e)
     return ok
+
+def run_single(args):
+    """runner() for one firmware, in this process: SIGTERM (the GUI's Stop) and
+    SIGHUP end it through runner()'s cleanup, with exit status 143 or 129."""
+    nohup = signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+    raise_on_sigterm()
+    if nohup:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    return runner(args)
 
 def parse_firmware_list(lines):
     """Parse `brand,path` lines of a .list file; bad lines are skipped."""
@@ -555,7 +666,7 @@ def main():
         firmware_path = os.path.abspath(sys.argv[3])
         if os.path.isfile(firmware_path) and not firmware_path.endswith('.list'):
             argv = (0, dh, mode, brand, firmware_path)
-            if not runner(argv):
+            if not run_single(argv):
                 exit(1)
 
         elif os.path.isfile(firmware_path) and firmware_path.endswith('.list') \
@@ -624,7 +735,7 @@ def main():
         firmware_path = os.path.abspath(sys.argv[2])
         if os.path.isfile(firmware_path):
             argv = (0, dh, mode, "auto", firmware_path)
-            if not runner(argv):
+            if not run_single(argv):
                 exit(1)
 
     elif sys.argv[1] == '-c':

@@ -4,8 +4,11 @@ import http.client
 import io
 import json
 import os
+import re
 import shutil
+import signal
 import socket
+import subprocess
 import threading
 import time
 import urllib.error
@@ -14,9 +17,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from gui import config_io, docker_mgr, inspector, security, server, upload
+from gui import config_io, docker_mgr, inspector, runner, security, server, upload
 from gui.__main__ import main
-from gui.runner import JobManager, describe_exit_code, windows_to_wsl_path
+from gui.runner import Job, JobManager, describe_exit_code, windows_to_wsl_path
 from gui.server import FirmAEHTTPServer
 
 
@@ -286,6 +289,48 @@ def test_runner_command_validation(fake_workspace):
 
 
 # ------------------------------------------------------------------ HTTP API tests
+
+@pytest.mark.skipif(os.name == "nt", reason="process groups")
+@pytest.mark.parametrize("runner_name, kind, grace", [
+    ("docker", "emulation", 60), ("docker", "docker_build", 10), ("local", "emulation", 10)])
+def test_stop_gives_a_docker_run_the_time_to_remove_its_container(fake_workspace, monkeypatch, repo_root,
+                                                                  runner_name, kind, grace):
+    sent, waits, killed = [], [], threading.Event()
+
+    class Proc:
+        pid = 4242
+
+        def wait(self, timeout=None):
+            waits.append(timeout)
+            raise subprocess.TimeoutExpired("x", timeout)
+
+    def killpg(pid, sig):
+        sent.append((pid, sig))
+        if sig == signal.SIGKILL:
+            killed.set()
+    monkeypatch.setattr(runner.os, "killpg", killpg)
+    jobs = JobManager(str(fake_workspace))
+    job = Job("j1", kind, "x", "run", runner_name, "auto", "x.bin", ["x"], {})
+    job.process = Proc()
+    jobs._jobs["j1"] = job
+    assert jobs.stop_job("j1") == (True, "Termination signal sent")
+    assert killed.wait(10)
+    assert waits == [grace] and sent == [(4242, signal.SIGTERM), (4242, signal.SIGKILL)]
+    # longer than docker-helper.py's stop_core: the polls, then `docker stop` (10 s)
+    m = re.search(r"^    STOP_GRACE_SECONDS = ([0-9]+)$", (repo_root / "docker-helper.py").read_text(), re.M)
+    assert runner.DOCKER_STOP_GRACE >= 2 * int(m.group(1)) + 10
+
+
+def test_exit_code_3_names_the_service_account(repo_root):
+    info = describe_exit_code(3)
+    assert info["name"] == "PRIVILEGE"
+    for text in (info["tr"], info["en"]):
+        assert "firmae-qemu" in text and "firmae.config" in text and "root" in text.lower()
+    static = repo_root / "gui" / "static"
+    guide = re.findall(r'"guide\.e3m": "(.*)"', (static / "app.js").read_text(encoding="utf-8"))
+    assert guide == [info["tr"], info["en"]]
+    assert 'data-i18n="guide.e3m">%s<' % info["tr"] in (static / "index.html").read_text(encoding="utf-8")
+
 
 def test_http_api_endpoints_and_csrf(gui_server, fake_workspace):
     base, _ = gui_server

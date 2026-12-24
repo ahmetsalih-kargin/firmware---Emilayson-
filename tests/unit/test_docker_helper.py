@@ -2,7 +2,11 @@
 (REFACTORING_PLAN 2.6, SECURITY.md S6). Docker itself is never called."""
 
 import importlib.util
+import os
+import signal
 import subprocess
+import sys
+import time
 
 import pytest
 
@@ -28,7 +32,7 @@ def dh(repo_root, tmp_path, monkeypatch):
         return b"CONTAINER ID   IMAGE   NAMES\n"
 
     monkeypatch.setattr(mod.sp, "check_output", fake)
-    monkeypatch.setattr(mod.sp, "call", fake)
+    monkeypatch.setattr(mod.sp, "call", lambda *a, **kw: (fake(*a, **kw), 0)[1])
 
     real_run = subprocess.run      # mod.sp IS subprocess: other callers keep the real one
 
@@ -46,7 +50,10 @@ def dh(repo_root, tmp_path, monkeypatch):
     helper = mod.docker_helper(str(tmp_path))
     monkeypatch.setattr(mod, "available_loop", lambda: "5")
     calls.clear()
-    return helper, calls, tmp_path
+    handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+    yield helper, calls, tmp_path
+    for s, handler in handlers.items():       # main() replaces them
+        signal.signal(s, handler)
 
 
 def test_check_mode_passes_names_as_arguments(dh):
@@ -77,11 +84,187 @@ def test_positional_parameters_are_not_evaluated_by_bash(dh, tmp_path):
     assert not (tmp_path / "PWNED").exists() and not (work / "PWNED").exists()
 
 
-def test_debug_mode_is_interactive(dh):
+def set_tty(monkeypatch, helper, tty):
+    stdin = type("Stdin", (), {"isatty": lambda self: tty})()
+    monkeypatch.setattr(_mod(helper)["sys"], "stdin", stdin)
+
+
+def test_debug_mode_is_interactive(dh, monkeypatch):
     helper, calls, _ = dh
+    set_tty(monkeypatch, helper, True)
     helper.run_core(0, "-d", "auto", "/fw/" + EVIL, "docker0_x")
     assert calls[1][:4] == ["docker", "exec", "-it", "docker0_x"]
     assert calls[1][-3:] == ["-d", "auto", EVIL]
+
+
+@pytest.mark.parametrize("mode", ["-d", "-r"])
+def test_without_a_terminal_the_pipeline_runs_in_the_foreground(dh, monkeypatch, mode):
+    """GUI job (stdin is /dev/null): `docker exec -t` refuses to start, and the
+    shell of run mode would end at once and take the container with it."""
+    helper, calls, _ = dh
+    set_tty(monkeypatch, helper, False)
+    assert helper._run_core(0, mode, "auto", "/fw/" + EVIL, "docker0_x") == ("docker0_x", True)
+    assert calls[1:] == [["docker", "exec", "-i", "docker0_x", "bash", "-c", helper.RUN_IN_CONTAINER,
+                          "_", mode, "auto", EVIL]]
+
+
+def test_run_mode_on_a_terminal_starts_the_pipeline_and_opens_a_shell(dh, monkeypatch):
+    helper, calls, _ = dh
+    set_tty(monkeypatch, helper, True)
+    assert helper._run_core(0, "-r", "auto", "/fw/x.bin", "docker0_x") == ("docker0_x", True)
+    assert calls[1][:4] == ["docker", "exec", "-d", "docker0_x"]
+    assert calls[2:] == [["docker", "exec", "-it", "docker0_x", "bash", "-c", "bash; exit 0"]]
+
+
+@pytest.mark.parametrize("rc", [1, 50, 126, 137])
+@pytest.mark.parametrize("tty", [True, False])
+@pytest.mark.parametrize("flag", ["-ed", "-er"])
+def test_failed_debug_or_run_command_makes_the_process_fail(dh, monkeypatch, tmp_path, flag, tty, rc):
+    helper, calls, root = dh
+    mod = _mod(helper)
+    set_tty(monkeypatch, helper, tty)
+    fw = tmp_path / "x.bin"
+    fw.write_text("x")
+    monkeypatch.setattr(mod["sp"], "call", lambda argv: rc)
+    monkeypatch.setattr(mod["docker_helper"], "stop_core", lambda self, n: b"")
+    monkeypatch.setitem(mod, "available_loop", lambda: "5")
+    monkeypatch.chdir(root)
+    monkeypatch.setattr(mod["sys"], "argv", ["docker-helper.py", flag, str(fw)])
+    with pytest.raises(SystemExit) as e:
+        mod["main"]()
+    assert e.value.code == 1
+    monkeypatch.setattr(mod["sp"], "call", lambda argv: 0)
+    mod["main"]()                                  # success: returns normally
+
+
+@pytest.mark.parametrize("tty", [True, False])
+@pytest.mark.parametrize("mode, ok", [("-d", True), ("-r", False)])
+def test_ctrl_c_is_the_normal_end_of_the_debug_console(dh, monkeypatch, caplog, mode, ok, tty):
+    """run.sh -d ends with 130 (ExitCode.SIGINT) then."""
+    helper, _, _ = dh
+    set_tty(monkeypatch, helper, tty)
+    monkeypatch.setattr(_mod(helper)["sp"], "call", lambda argv: 130)
+    assert helper._run_core(0, mode, "auto", "/fw/x.bin", "docker0_x") == ("docker0_x", ok)
+    assert bool([r for r in caplog.records if r.levelname == "ERROR"]) is not ok
+
+
+# The docker client: it accepts these signals even if it was started with them
+# blocked. "run" and "stop" take a moment; what they did is logged at the end.
+FAKE_DOCKER = r"""#!%s
+import os, signal, sys, time
+signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM, signal.SIGHUP, signal.SIGINT})
+argv = " ".join(sys.argv[1:])
+def log(text):
+    with open(os.environ["DOCKER_LOG"], "a") as f:
+        f.write(text + "\n")
+if argv.startswith("run --rm"):
+    print(5)
+elif argv.startswith("run -dit"):
+    log("run begin"); time.sleep(0.5); log("run end")
+elif argv.startswith("stop"):
+    log("stop begin"); time.sleep(0.5); log("stop end")
+elif " pkill " in argv:
+    log("pkill")
+elif " pgrep " in argv:
+    sys.exit(1)
+elif "release_container_loops" in argv:
+    log("release loops")
+elif "./run.sh" in argv:
+    log("run.sh")
+    if argv.startswith("exec -i "):
+        time.sleep(60)
+"""
+
+DRIVER = """
+import runpy, signal, sys, time
+signal.signal(signal.SIGINT, signal.default_int_handler)
+real = time.sleep
+time.sleep = lambda s: real(min(s, 0.05))
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+
+@pytest.mark.linux
+@pytest.mark.parametrize("flag, when, sig", [
+    ("-er", "run.sh", signal.SIGTERM), ("-ed", "run.sh", signal.SIGTERM), ("-ec", "run.sh", signal.SIGTERM),
+    ("-ea", "run.sh", signal.SIGTERM), ("-er", "run begin", signal.SIGTERM), ("-er", "run.sh", signal.SIGHUP),
+    ("-er", "run begin", signal.SIGINT), ("-ec", "run begin", signal.SIGINT)])
+def test_sigterm_to_the_group_removes_the_container(repo_root, tmp_path, flag, when, sig):
+    """The GUI's Stop: SIGTERM to the process group, maybe a second one while
+    the container is being removed. Without a cleanup it stays, with its QEMU.
+    Ctrl-C while the container is created: the same, but a second one is not
+    held back."""
+    (tmp_path / "bin").mkdir()
+    docker = tmp_path / "bin" / "docker"
+    docker.write_text(FAKE_DOCKER % sys.executable)
+    docker.chmod(0o755)
+    root = tmp_path / "root"
+    root.mkdir()
+    fw = tmp_path / "x.bin"
+    fw.write_text("x")
+    log = tmp_path / "log"
+    log.write_text("")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FIRMAE_")}
+    env.update(PATH="%s:%s" % (tmp_path / "bin", env["PATH"]), PYTHONPATH=str(repo_root), DOCKER_LOG=str(log),
+               FIRMAE_DB_PORT="1")                       # nothing listens there
+    p = subprocess.Popen([sys.executable, "-c", DRIVER, str(repo_root / "docker-helper.py"), flag]
+                         + (["dlink"] if flag in ("-ec", "-ea") else []) + [str(fw)],
+                         cwd=str(root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, start_new_session=True)
+
+    def send_at(line):
+        deadline = time.monotonic() + 30
+        while line not in log.read_text().splitlines():
+            assert p.poll() is None and time.monotonic() < deadline, log.read_text()
+            time.sleep(0.02)
+        os.killpg(p.pid, sig)
+    try:
+        send_at(when)
+        if sig != signal.SIGINT:
+            send_at("stop begin")
+        out = p.communicate(timeout=30)[0].decode()
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        p.stdout.close()
+    done = log.read_text().splitlines()
+    assert done[:2] == ["run begin", "run end"], done
+    assert done[-4:] == ["pkill", "release loops", "stop begin", "stop end"], done
+    assert p.returncode == (-sig if sig == signal.SIGINT else 128 + sig), out
+
+
+def test_ctrl_c_is_held_back_for_the_creation_only(dh, monkeypatch, tmp_path):
+    helper, _, _ = dh
+    mod = _mod(helper)
+    fw = tmp_path / "x.bin"
+    fw.write_text("x")
+    set_tty(monkeypatch, helper, False)
+    blocked = {}
+
+    def record(name):
+        blocked[name] = signal.pthread_sigmask(signal.SIG_BLOCK, []) & {signal.SIGTERM, signal.SIGINT}
+    monkeypatch.setattr(mod["sp"], "check_output", lambda argv, **kw: record("create"))
+    monkeypatch.setattr(mod["sp"], "call", lambda argv: record("run") or 0)
+    monkeypatch.setattr(helper, "stop_core", lambda name: record("cleanup"))
+    assert mod["runner"]((0, helper, "-r", "auto", str(fw))) is True
+    record("after")
+    assert blocked == {"create": {signal.SIGTERM, signal.SIGINT}, "run": set(), "cleanup": {signal.SIGTERM},
+                       "after": set()}
+
+
+def test_run_single_keeps_nohup(dh, monkeypatch):
+    mod = _mod(dh[0])
+    seen = []
+    monkeypatch.setitem(mod, "runner", lambda args: seen.append(
+        [signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)]) or True)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    assert mod["run_single"](()) is True
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    mod["run_single"](())
+    assert callable(seen[0][0]) and seen[0][1] == signal.SIG_IGN
+    assert callable(seen[1][1]) and seen[1][1] != signal.SIG_IGN
 
 
 def test_run_command_and_script(dh):
@@ -94,12 +277,6 @@ def test_run_command_and_script(dh):
 
 
 # ---------------------------------------------------------- hardening fixes
-
-import os  # noqa: E402
-import time  # noqa: E402
-
-import pytest  # noqa: E402,F811
-
 
 def _mod(helper):
     return type(helper).__init__.__globals__
@@ -146,6 +323,35 @@ def test_check_result_ignores_stale_result_file(dh):
     assert helper.check_result("fw", "d", "b", 7, True, since=time.time() - 5) is True
     res.write_text("false")
     assert helper.check_result("fw", "d", "b", 7, True, since=time.time() - 5) is False
+    res.write_text("partial")                      # only an analysis can be partial
+    assert helper.check_result("fw", "d", "b", 7, True, since=time.time() - 5) is False
+
+
+@pytest.mark.parametrize("result, steps, level, text", [
+    ("true", "nmap 0\nrsf 0\n", "INFO", "analysis finished"),
+    ("partial", "initializer 1\nnmap 0\nrsf 127\n", "WARNING",
+     "analysis incomplete, failed steps: initializer (1), rsf (127)"),
+    ("partial", None, "WARNING", "analysis incomplete, failed steps: unknown"),
+    ("false", "nmap 1\nrsf 1\n", "ERROR", "analysis failed"),
+])
+def test_partial_analysis_is_not_reported_as_finished(dh, monkeypatch, caplog, result, steps, level, text):
+    helper, _, root = dh
+    monkeypatch.setattr(_mod(helper)["util"], "get_iid", lambda p, ip: 5)
+    (root / "images").mkdir()
+    (root / "images" / "5.tar.gz").write_text("x")
+    log = root / "scratch" / "5" / "analysis_log"
+    log.mkdir(parents=True)
+    (root / "scratch" / "x.bin.log").write_text("[*] start\n\n")
+    for path, content in ((log.parent / "result", "true"), (log / "result", result), (log / "steps", steps)):
+        if content is not None:
+            path.write_text(content + ("" if path.name == "steps" else "\n"))
+    future = time.time() + 60                      # written by this run
+    os.utime(log.parent / "result", (future, future))
+    os.utime(log / "result", (future, future))
+    with caplog.at_level("INFO"):
+        assert helper._run_core(0, "-a", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", True)
+    outcome = [(r.levelname, r.getMessage()) for r in caplog.records if "analysis" in r.getMessage()]
+    assert len(outcome) == 1 and outcome[0][0] == level and text in outcome[0][1]
 
 
 def test_parse_firmware_list_skips_bad_lines(dh):
@@ -411,21 +617,25 @@ def run_argv_of(dh, monkeypatch, privileged):
     return calls[0], helper.firmae_root
 
 
-def test_default_run_argv_is_the_narrowed_set(dh, monkeypatch):
-    run, root = run_argv_of(dh, monkeypatch, None)
-    assert run[:6] == ["docker", "run", "-dit", "--rm", "--label", "org.firmae.managed=true"]
-    for path in (root + ":/work/FirmAE:ro", "/fw dir:/work/firmwares:ro",
-                 root + "/scratch:/work/FirmAE/scratch:rw", root + "/images:/work/FirmAE/images:rw"):
-        assert path in run
-    assert "no-new-privileges" in run
-    assert "org.firmae.loop=5" in run and "FIRMAE_LOOP_MINOR=5" in run
-    assert [run[i+1] for i, word in enumerate(run) if word == "--device-cgroup-rule"] == ["b 7:5 rmw"]
-    assert [run[i+1] for i, word in enumerate(run) if word == "--device"] == ["/dev/net/tun"]
-    assert {run[i+1] for i, word in enumerate(run) if word == "--cap-add"} == {"SYS_ADMIN", "NET_ADMIN"}
-    assert run[-3:] == ["--name", "docker0_x", "fcore"]
-    assert not any("privileged" in a for a in run) and "/dev:/dev" not in run
-    # block major 259 is also the NVMe disk: never allowed (audit finding)
-    assert not any("259" in a for a in run)
+def default_argv(root):
+    """The whole `docker run` command line with every option unset. Spelled out
+    on purpose: an added mount, capability, device or namespace flag must show up
+    here (SECURITY.md S7)."""
+    return ["docker", "run", "-dit", "--rm", "--label", "org.firmae.managed=true",
+            "-v", root + ":/work/FirmAE:ro", "-v", "/fw dir:/work/firmwares:ro",
+            "-v", root + "/scratch:/work/FirmAE/scratch:rw",
+            "-v", root + "/images:/work/FirmAE/images:rw",
+            "--cap-add", "SYS_ADMIN", "--cap-add", "NET_ADMIN", "--cap-add", "SYS_PTRACE",
+            "--cap-drop", "NET_BIND_SERVICE", "--cap-drop", "AUDIT_WRITE",
+            "--security-opt", "no-new-privileges", "--device", "/dev/net/tun",
+            "--label", "org.firmae.loop=5", "--env", "FIRMAE_LOOP_MINOR=5",
+            "--device-cgroup-rule", "b 7:5 rmw",      # one loop minor, never a whole major
+            "--name", "docker0_x", "fcore"]
+
+
+def test_default_run_argv_is_exactly_the_narrowed_set(dh, clean_env):
+    run, root = run_argv_of(dh, clean_env, None)
+    assert run == default_argv(root)
 
 
 @pytest.mark.parametrize("value", ["0", "", "yes", "true"])
@@ -602,7 +812,9 @@ def test_max_parallel_rejects(dh, value):
     ({"FIRMAE_DOCKER_MEMORY": ""}, []),
     ({"FIRMAE_DOCKER_MEMORY": "2g"}, ["--memory", "2g", "--memory-swap", "2g"]),
     ({"FIRMAE_DOCKER_MEMORY": "512M"}, ["--memory", "512M", "--memory-swap", "512M"]),
-    ({"FIRMAE_DOCKER_MEMORY": "1048576"}, ["--memory", "1048576", "--memory-swap", "1048576"]),
+    ({"FIRMAE_DOCKER_MEMORY": "6291456"}, ["--memory", "6291456", "--memory-swap", "6291456"]),
+    ({"FIRMAE_DOCKER_MEMORY": "6144k"}, ["--memory", "6144k", "--memory-swap", "6144k"]),
+    ({"FIRMAE_DOCKER_MEMORY": "6M"}, ["--memory", "6M", "--memory-swap", "6M"]),
     ({"FIRMAE_DOCKER_MEMORY": "9999999999k"}, ["--memory", "9999999999k", "--memory-swap", "9999999999k"]),
     ({"FIRMAE_DOCKER_CPUS": "2"}, ["--cpus", "2"]),
     ({"FIRMAE_DOCKER_CPUS": "1.5"}, ["--cpus", "1.5"]),
@@ -623,6 +835,9 @@ def test_docker_limit_args_accepts(dh, env, expected):
     ("FIRMAE_DOCKER_MEMORY", "12345678901"), ("FIRMAE_DOCKER_MEMORY", "2g "),
     ("FIRMAE_DOCKER_MEMORY", "2g\n"), ("FIRMAE_DOCKER_MEMORY", "1.5g"),
     ("FIRMAE_DOCKER_MEMORY", "2g --privileged"), ("FIRMAE_DOCKER_MEMORY", "\u0662g"),
+    # below Docker's minimum of 6 MiB
+    ("FIRMAE_DOCKER_MEMORY", "1"), ("FIRMAE_DOCKER_MEMORY", "1k"), ("FIRMAE_DOCKER_MEMORY", "5m"),
+    ("FIRMAE_DOCKER_MEMORY", "6143K"), ("FIRMAE_DOCKER_MEMORY", "6291455"),
     ("FIRMAE_DOCKER_CPUS", "0"), ("FIRMAE_DOCKER_CPUS", "0.0"), ("FIRMAE_DOCKER_CPUS", "0.00"),
     ("FIRMAE_DOCKER_CPUS", "1000"), ("FIRMAE_DOCKER_CPUS", "1.234"), ("FIRMAE_DOCKER_CPUS", "-1"),
     ("FIRMAE_DOCKER_CPUS", ".5"), ("FIRMAE_DOCKER_CPUS", "1."), ("FIRMAE_DOCKER_CPUS", "1e1"),
@@ -636,12 +851,14 @@ def test_docker_limit_args_rejects(dh, name, value):
         mod["docker_limit_args"]({name: value})
 
 
-def test_no_limit_variables_leave_the_run_argv_unchanged(dh, clean_env):
-    """Golden: with everything unset the argv is exactly what it was before."""
-    helper, calls, _ = dh
+@pytest.mark.parametrize("value", [None, ""])
+def test_no_limit_variables_leave_the_run_argv_unchanged(dh, clean_env, value):
+    helper, calls, root = dh
+    if value is not None:
+        for name in LIMIT_VARS[1:4]:               # FIRMAE_DOCKER_MEMORY, _CPUS, _PIDS
+            clean_env.setenv(name, value)
     helper.run_core(0, "-d", "auto", "/fw dir/x.bin", "docker0_x")
-    assert calls[0] == helper.run_argv([], "/fw dir", "docker0_x")
-    assert not set(calls[0]).intersection({"--memory", "--memory-swap", "--cpus", "--pids-limit"})
+    assert calls[0] == default_argv(str(root))
 
 
 def test_docker_limits_sit_before_the_container_name(dh, clean_env):
@@ -685,7 +902,8 @@ def test_invalid_docker_limit_starts_no_container(dh, clean_env):
 @pytest.mark.parametrize("mode", ["-ec", "-ea", "-er", "-ed"])
 @pytest.mark.parametrize("name, value", [
     ("FIRMAE_MAX_PARALLEL", "abc"), ("FIRMAE_MAX_PARALLEL", "1025"),
-    ("FIRMAE_DOCKER_MEMORY", "0"), ("FIRMAE_DOCKER_CPUS", "0"), ("FIRMAE_DOCKER_PIDS", "x"),
+    ("FIRMAE_DOCKER_MEMORY", "0"), ("FIRMAE_DOCKER_MEMORY", "5m"),
+    ("FIRMAE_DOCKER_CPUS", "0"), ("FIRMAE_DOCKER_PIDS", "x"),
     ("FIRMAE_QEMU_MEM_MAX", "2G"), ("FIRMAE_QEMU_CPU_QUOTA", "100"), ("FIRMAE_QEMU_TASKS_MAX", "50"),
 ])
 def test_bad_setting_exits_1_before_any_docker_call(dh, clean_env, mode, name, value):
@@ -763,21 +981,166 @@ def test_pool_size_is_min_of_cpus_firmwares_and_cap(dh, clean_env, n_fw, cpus, c
     assert _pool_size(dh, clean_env, n_fw, cpus, cap) == [expected]
 
 
-def test_loop_probe_excludes_reserved_and_invalid_devices(repo_root, monkeypatch):
+# ---------------------------------------------------------- loop device: probe, reservation, lock
+
+@pytest.fixture
+def loops(repo_root):
+    """The module with its real available_loop (the dh fixture replaces it)."""
     spec = importlib.util.spec_from_file_location("loops", repo_root / "docker-helper.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
+
+
+def test_available_loop_hands_the_reserved_minors_to_the_probe(loops, monkeypatch):
     calls = []
-    answers = iter(["5\n", "7:5\n259:1\n7:*\n7:6\n", "", "7:1 rmw\n7:05\n"])
-    def probe(args, **kwargs):
-        calls.append(args)
+    answers = iter(["5\n\n7 --privileged\n12\n", "6\n"])
+
+    def fake(argv, **kwargs):
+        calls.append(argv)
         return next(answers)
-    monkeypatch.setattr(mod.sp, "check_output", probe)
-    assert mod.available_loop() == "6"
-    assert "--network" in calls[1] and "none" in calls[1] and "--cap-drop" in calls[1]
-    assert "-v" not in calls[1] and "--privileged" not in calls[1]
-    with pytest.raises(mod.DockerSetupError):
-        mod.available_loop()
+    monkeypatch.setattr(loops.sp, "check_output", fake)
+    assert loops.available_loop() == "6"
+    assert calls[0][:3] == ["docker", "ps", "-a"] and "label=org.firmae.loop" in calls[0]
+    assert calls[1] == [
+        "docker", "run", "--rm", "--pull=never", "--network", "none", "--read-only",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--device", "/dev/loop-control:rw", "--entrypoint", "python3", "fcore",
+        "-I", "-c", loops.LOOP_PROBE_SCRIPT, "5", "12"]
+
+
+@pytest.mark.parametrize("answer", ["", "5\n", "05\n", "7:6\n", "6\n7\n", "-1\n", "6 rmw\n"])
+def test_unusable_probe_answer_is_refused(loops, monkeypatch, answer):
+    answers = iter(["5\n", answer])               # 5 is reserved
+    monkeypatch.setattr(loops.sp, "check_output", lambda argv, **kw: next(answers))
+    with pytest.raises(loops.DockerSetupError, match="No unused Docker loop device"):
+        loops.available_loop()
+
+
+@pytest.mark.parametrize("failing", ["ps", "run"])
+@pytest.mark.parametrize("error", [OSError("no docker"), subprocess.TimeoutExpired("docker", 30),
+                                   subprocess.CalledProcessError(125, "docker")])
+def test_probe_failure_starts_no_container_and_releases_the_lock(loops, monkeypatch, tmp_path, failing, error):
+    fcntl = pytest.importorskip("fcntl")
+    calls = []
+
+    def fake(argv, **kwargs):
+        calls.append(argv)
+        if argv[1] == failing:
+            raise error
+        return ""
+    monkeypatch.setattr(loops.sp, "check_output", lambda *a, **kw: b"")
+    helper = loops.docker_helper(str(tmp_path))
+    helper.daemon_apparmor = False
+    monkeypatch.setattr(loops.sp, "check_output", fake)
+    with pytest.raises(loops.DockerSetupError, match="Cannot inspect free loop devices"):
+        helper.start_container([], "/fw", "docker0_x")
+    assert not [c for c in calls if "-dit" in c]
+    fd = os.open(str(tmp_path), os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)      # raises if still held
+    finally:
+        os.close(fd)
+
+
+def test_lock_covers_the_choice_of_the_device_and_the_label(loops, monkeypatch, tmp_path):
+    """Two workers: without the lock both see the same free device, because the
+    label that reserves it appears only with the container."""
+    pytest.importorskip("fcntl")
+    import threading
+    published = []
+
+    def fake(argv, **kwargs):
+        if argv[:3] == ["docker", "ps", "-a"]:
+            return "".join(m + "\n" for m in published)
+        if "-dit" in argv:
+            label = [a for a in argv if a.startswith("org.firmae.loop=")]
+            time.sleep(0.2)                        # the container takes a while to appear
+            published.append(label[0].split("=")[1])
+            return b""
+        if argv[:2] == ["docker", "run"]:          # the probe: highest unreserved of 0..7
+            return "%d\n" % max(set(range(8)) - set(map(int, argv[argv.index("-c") + 2:])))
+        return b""
+    monkeypatch.setattr(loops.sp, "check_output", fake)
+    helper = loops.docker_helper(str(tmp_path))
+    helper.daemon_apparmor = False
+    workers = [threading.Thread(target=helper.start_container, args=([], "/fw", "docker%d_x" % i))
+               for i in range(3)]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join(30)
+    assert published == ["7", "6", "5"]
+
+
+def run_probe(loops, monkeypatch, capsys, tmp_path, devices, reserved=(), exists=(), error=None):
+    """Execute LOOP_PROBE_SCRIPT against a fake /sys/block. `devices` maps a
+    minor to "idle", "bound" or the content of its dev file; `exists` are minors
+    the kernel refuses with EEXIST. Returns (printed answer, minors added)."""
+    fcntl = pytest.importorskip("fcntl")
+    import errno
+    import sys
+    block = tmp_path / "block"
+    block.mkdir()
+    (block / "sda").mkdir()
+    for n, state in devices.items():
+        d = block / ("loop%d" % n)
+        d.mkdir()
+        (d / "dev").write_text((state if ":" in state else "7:%d" % n) + "\n")
+        if state == "bound":
+            (d / "loop").mkdir()
+    (tmp_path / "loop-control").write_text("")
+    added = []
+
+    def ioctl(fd, request, arg):
+        assert request == 0x4C80                   # LOOP_CTL_ADD
+        if error:
+            raise error
+        if arg in exists:
+            raise OSError(errno.EEXIST, "exists")
+        added.append(arg)
+        return arg
+    monkeypatch.setattr(fcntl, "ioctl", ioctl)
+    monkeypatch.setattr(sys, "argv", ["-c"] + [str(n) for n in reserved])
+    script = loops.LOOP_PROBE_SCRIPT.replace("/sys/block", str(block)) \
+        .replace("/dev/loop-control", str(tmp_path / "loop-control"))
+    try:
+        exec(compile(script, "probe", "exec"), {"__name__": "__main__"})
+    except SystemExit as e:
+        if e.code:
+            raise
+    return capsys.readouterr().out, added
+
+
+@pytest.mark.parametrize("devices, reserved, exists, answer, added", [
+    # the highest free device: the host's losetup and snapd take the lowest
+    ({0: "bound", 1: "idle", 2: "idle", 10: "idle"}, [], [], "10\n", []),
+    ({0: "idle", 1: "idle", 2: "idle"}, [2], [], "1\n", []),
+    ({0: "idle", 1: "idle", 2: "bound"}, [1], [], "0\n", []),
+    # every idle device is reserved: the kernel would not add one by itself
+    ({0: "idle", 1: "idle"}, [0, 1], [], "2\n", [2]),
+    ({0: "bound", 1: "idle"}, [1], [], "2\n", [2]),
+    ({0: "bound", 1: "bound"}, [], [], "2\n", [2]),
+    ({}, [], [], "0\n", [0]),
+    ({0: "idle"}, [0, 1, 2], [], "3\n", [3]),         # a label whose device is gone
+    ({0: "idle"}, [0], [1, 2], "3\n", [3]),           # somebody else adds devices as well
+    # bounded: nothing at or above LIMIT is ever added
+    ({4095: "bound"}, [], [], "", []),
+    ({3: "bound", 5000: "bound"}, [], [], "4\n", [4]),
+])
+def test_loop_probe_picks_or_adds_a_device(loops, monkeypatch, capsys, tmp_path,
+                                           devices, reserved, exists, answer, added):
+    assert run_probe(loops, monkeypatch, capsys, tmp_path, devices, reserved, exists) == (answer, added)
+
+
+def test_loop_probe_does_not_add_devices_whose_minor_is_shifted(loops, monkeypatch, capsys, tmp_path):
+    with pytest.raises(SystemExit, match="max_part"):      # loop1 is 7:16
+        run_probe(loops, monkeypatch, capsys, tmp_path, {0: "bound", 1: "7:16"})
+
+
+def test_loop_probe_reports_a_refused_ioctl(loops, monkeypatch, capsys, tmp_path):
+    with pytest.raises(PermissionError):
+        run_probe(loops, monkeypatch, capsys, tmp_path, {0: "bound"}, error=PermissionError(1, "no"))
 
 
 def test_symlink_output_never_mounted_read_write(dh):
