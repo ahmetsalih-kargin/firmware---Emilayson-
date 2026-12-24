@@ -16,6 +16,11 @@ Results (unchanged contract): ping, time_ping and ip are written only when
 ping succeeded, web and time_web only when the web check did; each holds one
 line ("true", the time in seconds, the address).
 
+Both modes stop waiting as soon as the emulation is gone (run.sh ended and no
+QEMU of this image runs). If the web check has not succeeded then, ended_early
+holds one line for the user: why, as far as emulation.log tells
+(firmae/pipeline.py appends it to "Web unreachable").
+
 Everything read here (isDhcp, ip_num, ip.N, hostfwd) is derived from the
 untrusted firmware and its serial log: every file is opened without following
 a symlink, must be a regular file and is read only up to a bound; addresses
@@ -28,6 +33,7 @@ import os
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -50,8 +56,18 @@ INITIAL_WAIT = 10          # `sleep 10` after starting run.sh, and again in each
 CURL_MAX_TIME = "2"
 PROBE_TIMEOUT = 30         # safety net only: curl stops after 2 s, `ping -c 1` after ~10 s
 RUN_SH_WAIT = 30           # wait_for_exit ${RUN_PID} 30
-STATE_FILES = ("ping", "time_ping", "ip", "web", "time_web")
+ENDED_EARLY = "ended_early"
+STATE_FILES = ("ping", "time_ping", "ip", "web", "time_web", ENDED_EARLY)
 LOG_FILE = "emulation.log"
+MAX_LOG_BYTES = 1 << 20    # end of emulation.log that is searched for KNOWN_CAUSES
+# lines that isolate_guest_network (firmae.config) and scripts/emulate.sh print
+# when they give up, and what the user is told (fixed text)
+KNOWN_CAUSES = (
+    (re.compile(rb"^Error: guest network isolation NOT applied \(", re.MULTILINE),
+     "guest network isolation refused, iptables/ip6tables failed"),
+    (re.compile(rb"^Error: QEMU was killed \(SIGKILL\) while FIRMAE_QEMU_MEM_MAX=", re.MULTILINE),
+     "QEMU killed while FIRMAE_QEMU_MEM_MAX is set, limit too low?"),
+)
 MAX_IP_NUM_BYTES = 65536   # larger ip_num files count as garbled (0 addresses)
 MAX_IP_BYTES = 4096        # larger ip.N files are ignored
 
@@ -136,13 +152,14 @@ _DEFAULT = object()
 
 
 def check_network(ips, check_timeout, max_ips=config.DEFAULT_CHECK_MAX_IPS, clock=None, run=probe,
-                  is_local=_DEFAULT):
+                  is_local=_DEFAULT, alive=None):
     """check_network of firmae.config (TAP mode): up to `check_timeout` s for a
     web answer from one of the first `max_ips` addresses, pinging them too.
     An address that is assigned to this host when it is to be probed
     (is_local, default local_address_check(); None: no such check) is skipped
     with a warning: the answer would come from the host, not from the guest.
-    The check ends when no address is left."""
+    The check ends when no address is left, or when alive() (default: not
+    asked) says that the emulation is gone: nothing of ours can answer then."""
     clock = clock or Clock()
     if is_local is _DEFAULT:
         is_local = local_address_check()
@@ -167,6 +184,8 @@ def check_network(ips, check_timeout, max_ips=config.DEFAULT_CHECK_MAX_IPS, cloc
         if all([local(ip) for ip in ips]):
             break
         for ip in ips:
+            if alive is not None and not alive():
+                return r
             if not local(ip):
                 if run(curl_tap("http://%s" % ip)) or run(curl_tap("https://%s" % ip)):
                     t_end = clock.precise()
@@ -239,6 +258,25 @@ def check_hostfwd(scratch_dir, iid, http, https, check_timeout, run_alive=None, 
 
 def read_state(dfd, name, limit):
     return hostfwd.read_regular_file(name, limit, dir_fd=dfd)
+
+
+def read_tail(dfd, name, limit):
+    """read_state for the last `limit` bytes: same rules (hostfwd.read_regular_file)."""
+    try:
+        fd = os.open(name, os.O_RDONLY | O_NOFOLLOW | hostfwd.O_NONBLOCK | O_CLOEXEC, dir_fd=dfd)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with open(fd, "rb", closefd=False) as f:
+            f.seek(max(0, st.st_size - limit))
+            return f.read(limit)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def is_dhcp(dfd):
@@ -444,6 +482,11 @@ class _Run:
     def alive(self):
         return self.child is not None and self.child.poll() is None
 
+    def emulating(self):
+        """run.sh (our child from the start until its cleanup is done) or a
+        QEMU of this image is still there -- hostfwd.emulation_state != "dead"."""
+        return self.alive() or bool(procutil.qemu_pids(self.cfg.SCRATCH_DIR, self.iid))
+
     def on_signal(self, signum, frame):
         code = SIGNAL_EXIT.get(signum, 128 + signum)
         if self.cleaning or self.pending is not None:
@@ -477,6 +520,21 @@ def _finish(ctx):
         ctx.finish()
 
 
+def ended_early(dfd, iid, child):
+    """One line: the emulation is gone, how run.sh (child) ended and, if
+    emulation.log has one of KNOWN_CAUSES, why."""
+    if child is None:
+        how = "run.sh could not be started"
+    elif child.returncode < 0:
+        how = "run.sh killed by signal %d" % -child.returncode
+    else:
+        how = "run.sh exit status %d" % child.returncode
+    # the end: KNOWN_CAUSES are among the last lines run.sh writes
+    log = read_tail(dfd, LOG_FILE, MAX_LOG_BYTES) or b""
+    causes = [text for pattern, text in KNOWN_CAUSES if pattern.search(log)]
+    return "the emulation ended early (%s); see scratch/%s/%s" % ("; ".join([how] + causes), iid, LOG_FILE)
+
+
 def _check(cfg, iid, work, dfd, ctx):
     """Everything between starting run.sh and the cleanup; returns the exit status."""
     rc = 0
@@ -497,13 +555,18 @@ def _check(cfg, iid, work, dfd, ctx):
     else:
         ips = guest_ips(dfd, ip_count(dfd, cfg.CHECK_MAX_IPS))
         _say("[*] Waiting web service... from %s: terminating after %d secs..." % (" ".join(ips), cfg.CHECK_TIMEOUT))
-        r = check_network(ips, cfg.CHECK_TIMEOUT, cfg.CHECK_MAX_IPS, clock=ctx.clock)
+        r = check_network(ips, cfg.CHECK_TIMEOUT, cfg.CHECK_MAX_IPS, clock=ctx.clock,
+                          alive=ctx.emulating)
 
     results = []
     if r.ping:
         results += [("ping", "true\n"), ("time_ping", "%s\n" % r.ping_time), ("ip", "%s\n" % r.ip)]
     if r.web:
         results += [("web", "true\n"), ("time_web", "%s\n" % r.web_time)]
+    elif not ctx.emulating():
+        reason = ended_early(dfd, iid, ctx.child)
+        _warn("[!] %s" % reason)
+        results.append((ENDED_EARLY, reason + "\n"))
     for name, text in results:
         try:
             write_state(dfd, name, text)

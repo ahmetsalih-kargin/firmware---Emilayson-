@@ -47,7 +47,8 @@ def check_world(repo_root, tmp_path, monkeypatch, capsys):
     shutil.copy(repo_root / "firmae.config", root)
     work = root / "scratch" / "5"
     work.mkdir(parents=True)
-    (work / "run.sh").write_text("#!/bin/bash\nexit 0\n")
+    # alive during the check: a dead emulation is not probed (test_check_py.py)
+    (work / "run.sh").write_text("#!/bin/bash\nexec sleep 60\n")
     (work / "run.sh").chmod(0o755)
     bindir = tmp_path / "bin"
     bindir.mkdir()

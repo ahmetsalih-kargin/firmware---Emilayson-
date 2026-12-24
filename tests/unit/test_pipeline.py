@@ -17,6 +17,7 @@ from firmae import config, __main__ as cli
 from firmae.errors import ExitCode
 from firmae.log import Reporter
 from firmae.pipeline import Pipeline
+from scripts import makeNetwork as mn
 
 pytestmark = pytest.mark.linux
 
@@ -144,6 +145,104 @@ def test_web_unreachable_is_exit_50_and_result_false(project, monkeypatch):
     assert (work / "result").read_text() == "false\n"
     assert "[-] Web unreachable" in out
     assert "Web service on" not in out
+
+
+def test_web_unreachable_says_that_the_emulation_ended_early(project, monkeypatch):
+    """scratch/<IID>/ended_early is written by firmae/check.py; an old one does not count."""
+    reason = "the emulation ended early (run.sh exit status 1); see scratch/%s/emulation.log" % IID
+    script = project / "scripts/makeNetwork.py"
+    normal = script.read_text()
+    script.write_text(normal + "open(os.path.join(d, 'ended_early'), 'w').write(%r)\n" % (reason + "\n"))
+    monkeypatch.setenv("STUB_WEB", "false")
+    code, out, work = run(project)
+    assert code == ExitCode.UNREACHABLE and (work / "result").read_text() == "false\n"
+    assert "[-] Web unreachable: %s\n" % reason in out
+    script.write_text(normal)
+    code, out, _ = run(project)
+    assert code == ExitCode.UNREACHABLE and "[-] Web unreachable\n" in out
+
+
+def built(work, run_sh=None, emulation=True):
+    """scratch/<IID> of an earlier successful run; run_sh None: this version's wrapper."""
+    work.mkdir(parents=True)
+    (work / "run.sh").write_text(mn.runShWrapper(int(IID)) if run_sh is None else run_sh)
+    (work / "run.sh").chmod(0o755)
+    os.symlink("./run.sh", work / "run_debug.sh")
+    for name, text in (("web", "true"), ("ping", "true"), ("ip", "192.168.0.1")):
+        (work / name).write_text(text + "\n")
+    if emulation:
+        (work / mn.EMULATION_FILE).write_text("FORMAT=1\n")
+
+
+OLD_RUN_SH = '#!/bin/bash\ntouch "$PROJECT/old_script_ran"\n'
+MODE_STUB = '#!/bin/bash\necho "$1" >> "$PROJECT/modes"\n[ ! -e "scratch/$2/run.sh" ] || "scratch/$2/run.sh"\n'
+
+
+def test_a_current_image_is_reused(project):
+    (project / "scripts/run_mode.sh").write_text('echo "$1" >> "$PROJECT/modes"\n')
+    built(project / "scratch" / IID)
+    code, out, work = run(project, option="run")
+    assert code == ExitCode.OK and (project / "modes").read_text() == "run\n"
+    assert "already succeed emulation!!!" in out
+    assert not (project / "image_done").exists()
+    assert (work / "run.sh").read_text() == mn.runShWrapper(int(IID))
+
+
+@pytest.mark.parametrize("how", ["old script", "no emulation.conf", "symlink", "no network found"])
+def test_an_image_of_another_version_is_built_again(project, how):
+    """The run.sh of upstream and of older versions is a complete script that
+    runs QEMU as root and opens network shells: never start it."""
+    (project / "scripts/run_mode.sh").write_text(MODE_STUB)
+    work = project / "scratch" / IID
+    if how == "no emulation.conf":
+        built(work, emulation=False)
+    elif how == "symlink":
+        built(work)
+        (work / "run.sh").rename(work / "wrapper")
+        os.symlink("wrapper", work / "run.sh")
+    else:
+        built(work, run_sh=OLD_RUN_SH)
+    if how == "no network found":        # makeNetwork.py succeeds without writing run.sh
+        (project / "scripts/makeNetwork.py").write_text("")
+    code, out, _ = run(project, option="run")
+    assert code == ExitCode.OK and (project / "modes").read_text() == "run\n"
+    assert (project / "image_done").exists()
+    assert not (project / "old_script_ran").exists() and not (work / "run.sh").exists()
+    assert out.count("was built by another FirmAE version") == 1
+    assert "already succeed emulation" not in out
+    assert (work / "result").read_text() == ("false\n" if how == "no network found" else "true\n")
+
+
+def test_an_old_script_of_a_failed_image_is_not_started_either(project):
+    """web is not true, so the image is built anyway; if no network is found
+    then, `run` started the run.sh that was still there."""
+    (project / "scripts/run_mode.sh").write_text(MODE_STUB)
+    (project / "scripts/makeNetwork.py").write_text("")
+    work = project / "scratch" / IID
+    built(work, run_sh=OLD_RUN_SH)
+    (work / "web").unlink()
+    code, out, _ = run(project, option="run")
+    assert code == ExitCode.OK and (project / "image_done").exists()
+    assert not (project / "old_script_ran").exists()
+    assert "was built by another FirmAE version" not in out
+
+
+def test_a_failed_rebuild_does_not_leave_the_old_success(project, monkeypatch):
+    """check mode takes a "true" in scratch/<IID>/result as it is: it must not
+    outlive the image it belongs to."""
+    (project / "scripts/run_mode.sh").write_text(MODE_STUB)
+    work = project / "scratch" / IID
+    built(work, run_sh=OLD_RUN_SH)
+    (work / "result").write_text("true\n")
+    monkeypatch.setenv("STUB_IMAGE_RC", "1")
+    code, out, _ = run(project, option="run")
+    assert code == ExitCode.IMAGE and "was built by another FirmAE version" in out
+    code, _, _ = run(project)
+    assert code == ExitCode.IMAGE and not (work / "result").exists()
+    monkeypatch.delenv("STUB_IMAGE_RC")
+    code, _, _ = run(project)
+    assert code == ExitCode.OK and (project / "image_done").exists()
+    assert (work / "result").read_text() == "true\n"
 
 
 def test_rootfs_not_extracted(project, monkeypatch):
@@ -296,12 +395,42 @@ esac
     monkeypatch.chdir(project)
     # Simulate only the CLI privilege check; the stage stubs run as this user.
     monkeypatch.setattr(cli, "os", Mock(wraps=os, geteuid=lambda: 0))
+    monkeypatch.setattr(cli.qemu, "check_guest_account", lambda: None)
     code = cli.main(["-c", "dlink", str(fw)])
     seen = [os.path.basename(l) for l in (project / "extractor_calls").read_text().splitlines()]
     assert seen == ["a.bin", "a.bin", "b.bin", "b.bin", "c.bin", "c.bin"]     # -nk and -nf for each
     results = {i: (project / "scratch" / i / "result").read_text().strip() for i in ids.values()}
     assert results == {"987654": "true", "987655": "extraction fail", "987656": "true"}
     assert code == ExitCode.EXTRACTION
+
+
+@pytest.mark.parametrize("account,setpriv,message", [
+    (None, None, "Missing firmae-qemu account"),
+    ((0, 990), None, "both must be non-zero"),
+    ((990, 0), None, "both must be non-zero"),
+    ((990, 990), "/nonexistent/setpriv", "/nonexistent/setpriv is missing or not executable"),
+])
+def test_without_the_qemu_account_nothing_is_started(project, monkeypatch, capsys, account, setpriv, message):
+    """A refused start was found only after the extraction and the image build."""
+    import pwd
+    from types import SimpleNamespace
+
+    def getpwnam(name):
+        assert name == "firmae-qemu"
+        if account is None:
+            raise KeyError(name)
+        return SimpleNamespace(pw_uid=account[0], pw_gid=account[1])
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(cli, "os", Mock(wraps=os, geteuid=lambda: 0))
+    monkeypatch.setattr(pwd, "getpwnam", getpwnam)
+    if setpriv:
+        monkeypatch.setattr(cli.qemu, "SETPRIV", setpriv)
+    assert cli.main(["-c", "dlink", fw(project)]) == ExitCode.PRIVILEGE == 3
+    out = capsys.readouterr().out
+    assert "[-] Error: " in out and message in out
+    if not setpriv:           # names the fix
+        assert "useradd --system" in out and "README.md" in out
+    assert not (project / "extractor_calls").exists() and not (project / "scratch").exists()
 
 
 def test_debug_mode_rejects_a_directory(project, tmp_path, monkeypatch, capsys):

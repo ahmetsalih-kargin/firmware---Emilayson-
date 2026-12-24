@@ -846,7 +846,8 @@ def test_dhcp_check_leading_zeros_are_decimal(dhcp_check):
 @linux
 def test_tap_branch_ignores_the_mapping_file(dhcp_check):
     """TAP mode is unchanged: the guest IPs from ip.N, check_network with ping."""
-    calls, state, _ = dhcp_check(mapping(10123, 10124), isdhcp="false", ips=("192.168.0.1",))
+    calls, state, _ = dhcp_check(mapping(10123, 10124), isdhcp="false", ips=("192.168.0.1",),
+                                 run_sh='python3 -c "import time; time.sleep(30)"')
     assert "ping -c 1 192.168.0.1" in calls
     assert "curl http://192.168.0.1" in calls
     assert not any("127.0.0.1" in c for c in calls)

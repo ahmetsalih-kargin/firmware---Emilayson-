@@ -21,9 +21,11 @@ import stat
 import subprocess
 import time
 
+from scripts.makeNetwork import EMULATION_FILE, runShWrapper
 from scripts.procgroup import run_with_timeout
 
-from . import extractuser, lockprune, slots
+from . import extractuser, hostfwd, lockprune, slots
+from .check import ENDED_EARLY
 from .config import VALID_ARCHS
 from .errors import ExitCode, FirmAEError
 from .state import State
@@ -781,7 +783,17 @@ class Pipeline:
         st.write_time("arch", time.monotonic() - t_start)
 
         # -------- QEMU image + network inference
+        if not self._emulation_is_current(iid):
+            if st.flag("web"):
+                say.info("scratch/%s was built by another FirmAE version (run.sh or %s): "
+                         "building the image again" % (iid, EMULATION_FILE), "image")
+            # makeNetwork.py writes run.sh only when it finds a network; without
+            # these files a later step cannot start the old script either. result
+            # first: if this run fails, check mode must not take the old "true"
+            for name in ("result", "web", "ping", "run.sh", EMULATION_FILE):
+                st.remove(name)
         if not st.flag("web"):
+            st.remove(ENDED_EARLY)                  # of an earlier run
             self._hwprofile_static(tarball)         # informational; before the image is built
             t = time.monotonic()
             self._step("tar2db", ["python3", "-u", "./scripts/tar2db.py", "-i", iid, "-f",
@@ -823,9 +835,13 @@ class Pipeline:
         else:
             st.write("result", "false")
 
+        # firmae/check.py: the emulation was gone before the web check ended
+        early = "" if web else st.read(ENDED_EARLY, "")[:500]
+        early = early and ": " + early
+
         if self.option == "check":
             if not web:
-                raise FirmAEError("result", ExitCode.UNREACHABLE, "Web unreachable")
+                raise FirmAEError("result", ExitCode.UNREACHABLE, "Web unreachable" + early)
             return self._finish()
 
         rc = self._run_mode(iid, arch, brand, ip, web, ping)
@@ -833,8 +849,17 @@ class Pipeline:
             return ExitCode(rc) if rc in ExitCode._value2member_map_ else ExitCode.INTERNAL
         if (self.option == "analyze" and not web) or (self.option == "debug" and not ping):
             raise FirmAEError("result", ExitCode.UNREACHABLE,
-                              "Web unreachable" if self.option == "analyze" else "Network unreachable")
+                              ("Web unreachable" if self.option == "analyze" else "Network unreachable") + early)
         return self._finish()
+
+    def _emulation_is_current(self, iid):
+        """scratch/<IID>/ holds what this version's makeNetwork.py writes: the
+        fixed run.sh wrapper and emulation.conf. A run.sh of upstream or of an
+        older version is a complete script: it starts QEMU as root and opens
+        network shells, so it must not be used."""
+        wrapper = runShWrapper(int(iid)).encode()
+        return (hostfwd.read_regular_file(self.state.path("run.sh"), len(wrapper) + 1) == wrapper
+                and os.path.isfile(self.state.path(EMULATION_FILE)))
 
     def _finish(self):
         self.say.info("cleanup", "done")

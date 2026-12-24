@@ -317,7 +317,9 @@ def world(repo_root, tmp_path, monkeypatch, capsys, procs):
         (work / "run.sh").write_text("#!/bin/bash\n%s\n" % body)
         (work / "run.sh").chmod(0o755)
     w.run_sh = set_run_sh
-    set_run_sh("echo started; echo to-stderr >&2")
+    # run.sh becomes this image's "QEMU": the emulation lives until the check stops it
+    set_run_sh("echo started; echo to-stderr >&2\n"
+               "exec -a qemu-system-mipsel python3 %s -drive file=%s/image.raw --life 60" % (fake, work))
 
     def run(argv=(IID, "mipsel"), clock=None, curl_ok=None, ping_ok=False):
         for k, v in (("CURL_OK", curl_ok), ("PING_OK", "1" if ping_ok else None)):
@@ -714,7 +716,93 @@ def test_missing_run_sh_is_reported_in_the_log(world):
     rc, out, err = world.run(curl_ok="http://10.0.0.1")
     assert rc == 0 and "Check inferred emulation end" in out
     assert "run.sh: No such file or directory" in (world.work / "emulation.log").read_text()
-    assert world.state["web"] == "true\n"          # as before: the check itself still ran
+    # no emulation: whoever answers on that address is not the guest
+    assert world.calls == [] and world.state == {
+        "ended_early": "the emulation ended early (run.sh could not be started); see scratch/5/emulation.log\n"}
+
+
+@pytest.mark.parametrize("body,how", [
+    ("echo 'Error: guest network isolation NOT applied (ip6tables: not installed); refusing TAP emulation' >&2\n"
+     "echo Done!; exit 1",
+     "run.sh exit status 1; guest network isolation refused, iptables/ip6tables failed"),
+    ("echo -n 'Starting emulation of firmware... '\n"
+     "printf '\\nError: QEMU was killed (SIGKILL) while FIRMAE_QEMU_MEM_MAX=64M is set; the limit may be too low\\n' >&2\n"
+     "echo Done!",
+     "run.sh exit status 0; QEMU killed while FIRMAE_QEMU_MEM_MAX is set, limit too low?"),
+    # only the start of a line counts
+    ("echo 'guest says: Error: guest network isolation NOT applied (x)'; exit 3", "run.sh exit status 3"),
+    ("kill -KILL $$", "run.sh killed by signal 9"),
+])
+@pytest.mark.parametrize("dhcp", [False, True], ids=["tap", "dhcp"])
+def test_a_refused_or_dead_emulation_ends_the_check_and_says_why(world, dhcp, body, how):
+    """The TAP branch polled for CHECK_TIMEOUT (360 s) although run.sh had
+    ended, and the user saw only "Web unreachable"."""
+    tap(world, "10.0.0.1")
+    if dhcp:
+        (world.work / "isDhcp").write_text("true")
+        (world.work / "hostfwd").write_text("tcp 80 10123\n")
+    world.run_sh(body)
+    (world.work / "ended_early").write_text("stale\n")
+    rc, out, err = world.run(curl_ok="http://10.0.0.1", ping_ok=True)
+    assert rc == 0 and "Check inferred emulation end" in out      # exit status unchanged
+    assert world.calls == []                       # nothing of ours can answer
+    assert world.clock.slept == [10, 10]
+    line = "the emulation ended early (%s); see scratch/5/emulation.log" % how
+    assert world.state == {"ended_early": line + "\n"}
+    assert "[!] %s\n" % line in err
+
+
+def test_the_cause_is_found_at_the_end_of_a_long_log(world):
+    """emulate.sh writes the line last, after everything QEMU printed."""
+    tap(world, "10.0.0.1")
+    world.run_sh("head -c %d /dev/zero | tr '\\0' 'x'\n"
+                 "printf '\\nError: QEMU was killed (SIGKILL) while FIRMAE_QEMU_MEM_MAX=64M is set\\n'\n"
+                 "echo Done!" % (check.MAX_LOG_BYTES + 5))
+    world.run(curl_ok="http://10.0.0.1")
+    assert "limit too low?" in world.state["ended_early"]
+
+
+def test_read_tail_is_bounded_and_reads_regular_files_only(tmp_path):
+    (tmp_path / "log").write_bytes(b"0123456789")
+    os.symlink("log", tmp_path / "link")
+    os.mkfifo(tmp_path / "fifo")
+    (tmp_path / "dir").mkdir()
+    fds = len(os.listdir("/proc/self/fd"))
+    dfd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        assert check.read_tail(dfd, "log", 4) == b"6789"
+        assert check.read_tail(dfd, "log", 100) == b"0123456789"
+        for name in ("link", "fifo", "dir", "missing"):
+            assert check.read_tail(dfd, name, 100) is None, name
+    finally:
+        os.close(dfd)
+    assert len(os.listdir("/proc/self/fd")) == fds
+
+
+def test_check_network_stops_at_the_first_probe_after_the_emulation_died():
+    left = [True] * 3
+    calls = []
+    r = check.check_network(["10.0.0.1", "10.0.0.2"], 360, clock=FakeClock(), is_local=None,
+                            run=lambda argv: calls.append(argv[-1]) or argv[0] == "ping",
+                            alive=lambda: bool(left) and left.pop())
+    # three addresses probed (10.0.0.1, .2, .1), then no more; what was seen stays
+    assert [c for c in calls if "/" not in c] == ["10.0.0.1", "10.0.0.2", "10.0.0.1"]
+    assert r.ping and not r.web
+
+
+def test_a_qemu_that_outlives_run_sh_is_still_checked(world, procs):
+    tap(world, "10.0.0.1")
+    world.run_sh("exit 1")
+    q = world.qemu()
+    rc, out, _ = world.run(curl_ok="http://10.0.0.1")
+    assert rc == 0 and world.state["web"] == "true\n" and "ended_early" not in world.state
+    assert q.wait(timeout=10) == -signal.SIGTERM
+
+
+def test_a_live_emulation_without_a_web_server_is_not_called_dead(world):
+    tap(world, "10.0.0.1")
+    rc, _, err = world.run(ping_ok=True)
+    assert set(world.state) == {"ping", "time_ping", "ip"} and "ended early" not in err
 
 
 def test_dhcp_ownership_failure_is_logged_and_ends_the_check(world, procs):
@@ -723,7 +811,7 @@ def test_dhcp_ownership_failure_is_logged_and_ends_the_check(world, procs):
     world.qemu()
     stub(world.bindir, "ss", "exit 1")
     rc, out, err = world.run(curl_ok="http://127.0.0.1:10123")
-    assert rc == 0 and world.state == {}
+    assert rc == 0 and world.state == {}           # QEMU runs: not "ended early"
     assert "on 127.0.0.1 port(s) 10123/10124 (guest 80/443)" in out
     assert "no listener found on port 10123 (web=false)" in err
     assert "answer on 127.0.0.1:10123 does not count; web check stopped" in err
@@ -733,14 +821,16 @@ def test_dhcp_ownership_failure_is_logged_and_ends_the_check(world, procs):
 def test_dhcp_without_web_port_mapping_probes_nothing_and_does_not_wait(world):
     (world.work / "isDhcp").write_text("true")
     (world.work / "hostfwd").write_text("udp 161 10126\n")
+    world.run_sh("exit 0")
     rc, out, _ = world.run()
     assert "port(s) -/- (guest 80/443)" in out
-    assert world.calls == [] and world.state == {}
+    assert world.calls == [] and set(world.state) == {"ended_early"}
     assert world.clock.slept == [10]                # no second `sleep 10`, no probe loop
 
 
 def test_tap_without_addresses_does_not_wait_either(world):
     tap(world)
+    world.run_sh("exit 0")
     world.run()
     assert world.clock.slept == [10] and world.calls == []
 
