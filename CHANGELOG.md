@@ -6,6 +6,21 @@ All changes are relative to upstream `master` `653565b`. Step numbers refer to
 
 ## [Unreleased] — refactor/hardening
 
+### İnceleme düzeltmeleri — Docker, emülasyon başlangıcı ve sonuç bildirimi
+
+- **Docker.** Ana konteynere `SYS_PTRACE` eklendi. DHCP imajının web denetimi, yanıt veren portun QEMU'ya ait olduğunu doğrulamak için bu yetkiyi kullanır. Loop yoklaması ayrılmamış en yüksek numaralı boş aygıtı seçer, boş aygıt yoksa bir tane ekler. Seçilen aygıt hâlâ dolu görünüyorsa bağlama en çok beş kez denenir.
+- **Davranış değişikliği (Docker yardımcısı).** `-ed` ve `-er` başarısız olduğunda 1 ile çıkar. Ctrl-C ile kapatılan `-ed` normal bitiş sayılır ve 0 döner. Terminal yoksa `-er` işlem hattını ön planda çalıştırır. 6 MiB altındaki `FIRMAE_DOCKER_MEMORY` değerleri reddedilir. Konteynerdeki `sudo` boşluk içeren argümanları bölmez. Bunun için Docker imajını yeniden derleyin.
+- **Docker işini durdurma.** Tek firmware koşuları SIGTERM veya SIGHUP aldığında konteynerini kaldırır ve 143 veya 129 ile çıkar. Panel, Docker işlerini zorla sonlandırmadan önce 60 saniye bekler. Bu yol gerçek Docker'da denenmedi.
+- **Davranış değişikliği (analiz).** `analysis_log/result` artık her zaman `true` değildir. Adım durumlarına göre `true`, `partial` veya `false` yazılır. Docker yardımcısı eksik analizde başarısız adımları listeler. Çıkış kodu değişmedi. Fuzzer ve RouterSploit, Docker'da salt okunur olan proje dizini yerine `scratch/<IID>/analysis_log/` altına yazar.
+- **Tarayıcı hesabı.** `install.sh`, sabitlenen Selenium sürümünü artık sistem geneline kurar, çünkü `firmae-browser` kurulumu yapan kullanıcının `~/.local` dizinini okuyamaz. Paket yüklenemiyorsa nedeni gösterilir ve `initializer 1` kaydedilir. Mevcut kurulumlar için komut [README'de](README.md#kurulu-bir-kopyayı-güncelliyorsan) bulunur.
+- **Emülasyon başlangıcı.** `run.sh`, `firmae-qemu` hesabı veya `setpriv` eksikse çıkarımdan önce 3 ile durur. QEMU'nun TAP kapatma betiği devre dışı bırakıldı, çünkü seccomp altında bu betiği başlatmak QEMU'yu sonlandırıyordu. İlk emülasyonun eski seri günlüğü silinir. QEMU başlatılması reddedilirse ağ çıkarımı eski günlüğü okumadan durur.
+- **Sonuç bildirimi.** Emülasyon kapandığında denetim süre dolmadan biter. Nedeni `scratch/<IID>/ended_early` dosyasına ve `Web unreachable` iletisine eklenir. Bellek sınırı açıkken SIGKILL alan QEMU ayrıca bildirilir. Paneldeki 3 kodunun açıklaması `firmae-qemu` hesabını da içerir.
+- **Eski imajlar.** İşlem hattı, eski sürümün `run.sh` betiğini veya eksik `emulation.conf` dosyasını bulduğunda imajı yeniden oluşturur. Eski `result` önce silinir, böylece yarıda kalan işlem başarılı görünmez. Check modu, kayıtlı başarılı sonucu olan imajı yeniden oluşturmaz.
+- **Ağ.** Her güvenlik duvarı komutu kilidi en çok beş saniye bekler. Yalıtım kurulamazsa aracın kendi iletisi gösterilir. `scripts/delete.sh` artık `scripts/` dizininden de çalışır ve imajın eski `tap<IID>_*` aygıtlarını ve kurallarını da kaldırır.
+- **Debug.** `install.sh` artık seri konsolun kullandığı `socat` aracını kurar. `debug.py` eksik root yetkisini ve eksik `socat` aracını açıkça bildirir. Ctrl-C ile çıkış kodu 130 olur.
+- **NVRAM.** Semafor alınamadığında (örneğin konuk C kitaplığında `ftok` yoksa) imajdaki `/firmadyne/libnvram.override/` değerleri kilitsiz kopyalanır. Kabuksuz kopyalamaya geçen sürüm bu durumda onları atlıyordu. Yeni konuk kütüphaneleri için yeniden derleme ve imaj adımları geçerlidir.
+- **Bilinen sınırlar.** Panelden başlatılan debug modu, eksik analizin çıkış kodu, boş `routersploit` alt modülü, durdurulan Docker işleri ve bellek sınırı uyarısı [README'de](README.md#bilinen-sınırlar) açıklanır.
+
 ### Emülasyon yetkileri, ağ yalıtımı ve NVRAM
 
 - QEMU için ayrı hesap ve seccomp, tarayıcı için zorunlu sandbox getirildi. Debug erişimi özel seri soketle sınırlandı.

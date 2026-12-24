@@ -1,5 +1,57 @@
 # FirmAE Test Raporu
 
+## 23 Aralık 2026 — Tam paket ve gerçek firmware koşuları
+
+Tablo `8c4b80b` commit'indeki kodu ölçer. Sonraki inceleme düzeltmeleri bu sonuçlara dahil değildir. Koşular WSL üzerinde yapıldı.
+
+| Kontrol | Sonuç |
+| --- | --- |
+| Tam birim paketi | 2.976 test geçti, 8 test atlandı, başarısız test yok. Süre 357 saniye. |
+| WNAP320 | Çıkış kodu 0, 415,5 saniye. `web` ve `ping` `true`, adres `192.168.0.100`. IPv4 ve IPv6 yalıtımı uygulandı. Konuğun 16 bağlantı denemesi engellendi. |
+| DIR-868L | Çıkış kodu 0, 453,7 saniye. `web` ve `ping` `true`, adres `192.168.0.1`. |
+| Kaynak sınırlı WNAP320 | 2G bellek, %200 CPU ve 256 görev sınırıyla çıkış kodu 0, 415,4 saniye. Okunan değerler `memory.max=2147483648`, `memory.swap.max=0`, `cpu.max=200000 100000`, `pids.max=256`. |
+| QEMU yetkileri | İlk ve son QEMU'nun tüm iş parçacıkları `firmae-qemu` UID/GID değerleriyle çalıştı. `CapEff=0`, `NoNewPrivs=1` ve `Seccomp=2` okundu. Süreç yalnızca başlangıçta yaklaşık 0,2 saniye root olarak kaldı. |
+| Temizlik | Koşulardan sonra süreç, loop aygıtı, bağlama, ağ arayüzü veya güvenlik duvarı kuralı kalmadı. |
+
+**Kapsam sınırı.** `firmae-qemu` hesabı özel bir bağlama ad alanında sağlandı. `install.sh` çalıştırılmadı. Koşular gerçek Docker'da yapılmadı.
+
+### İnceleme düzeltmelerinden sonra
+
+24 Aralık 2026 koşuları da WSL üzerinde yapıldı. İlk tablo düzeltmelerin son halini ölçer.
+
+| Kontrol (son kod) | Sonuç |
+| --- | --- |
+| Sözdizimi | `bash -n` 7 dosyada, `py_compile` 33 dosyada ve `node --check` `app.js` için hatasız bitti. |
+| Tam birim paketi | 3.128 test geçti, 6 test atlandı, başarısız test yok. Süre 416 saniye. Atlananların dördü root yetkisi ister ve ayrı root koşusunda geçti. Kalan ikisi kurulu olmayan Scrapy'yi ister ve çalıştırılmadı. |
+| Root ile testler | Root işaretli 2 test geçti. `test_image_py`, `test_extractuser`, `test_hwprofile_integration` ve `test_lock_dirs` dosyalarında root olarak 204 test geçti, 2 test atlandı. Bu iki test root ile çalışmamalıdır ve yetkisiz koşuda geçti. |
+| WNAP320, sıfırdan | Çıkış kodu 0, 419 saniye. `web` ve `ping` `true`, adres `192.168.0.100`. QEMU iş parçacıkları hizmet hesabının UID değeriyle çalıştı. `CapEff=0`, `NoNewPrivs=1` ve `Seccomp=2` okundu. |
+| Eski sürüm imajı (benzetim), yarıda kesme | Run modunda yeniden oluşturma sırasında SIGINT gönderildi. İşlem 0,4 saniye sonra 130 ile çıktı. Eski `result`, `web`, `ping`, `run.sh` ve `emulation.conf` dosyaları kalmadı. |
+| Eski sürüm imajı (benzetim), tam koşu | Run modunda imaj yeniden oluşturuldu ve eski `run.sh` çalıştırılmadı. Web servisi HTTP 200 döndürdü, süre 433 saniye. SIGINT'ten 0,8 saniye sonra 130 ile çıktı. |
+| Analiz, araçlar eksik | WNAP320, dış erişimi olmayan ayrı bir ağ ad alanında çalıştı. Nmap ve Selenium yokken beş adımın tümü başarısız oldu. `result=false`, çıkış kodu 0. |
+| Analiz, nmap yerine küçük bir taklit program | `initializer` 1, `nmap` 0, `fuzzer_ci` 0, `fuzzer_bof` 0, `rsf` 127. `result=partial`. |
+| Analizi durdurma | Fuzzer sırasında gönderilen SIGINT'ten 0,4 saniye sonra 130 ile çıktı. `fuzzer_image` kaldırıldı. |
+
+İkinci tablo düzeltmelerin ilk halini ölçer. `pipeline.py`, `check.py`, `docker-helper.py` ve GUI bu koşulardan sonra yeniden değişti. Aşağıdaki koşular son kodla tekrarlanmadı.
+
+| Kontrol (düzeltmelerin ilk hali) | Sonuç |
+| --- | --- |
+| DIR-868L | Çıkış kodu 0, 464 saniye. `web` ve `ping` `true`, adres `192.168.0.1`. |
+| Kaynak sınırlı WNAP320 | 2G bellek, %200 CPU ve 256 görev sınırıyla çıkış kodu 0, 426 saniye. `web` ve `ping` `true`. Sınırlar iki QEMU'nun da cgroup dosyalarından okundu. |
+| Durdurma | Konuk HTTP 200 döndürürken gönderilen SIGINT'ten 0,8 saniye sonra 130 ile çıktı. Yeni bir koşunun web denetimi sırasında durdurma 0,7 saniye sürdü. |
+| Debug modu | Özel seri konsolda `id` (`uid=0`) ve `uname -a` (4.1.17+ mips) yanıt verdi. Çıkış kodu 0. |
+| Eksik `firmae-qemu` hesabı | 0,2 saniye sonra 3 ile çıktı. QEMU başlatılmadı. |
+| 64M bellek sınırı | 90 saniye sonra 50 ile çıktı. İleti nedeni içerdi: QEMU sonlandırıldı, sınır çok düşük olabilir. |
+| NVRAM kitaplıkları | Konuk imajındaki kitaplıkların özetleri, değişen `nvram.c` dosyasından derlenenlerle eşleşti. |
+
+Hiçbir koşudan sonra süreç, loop aygıtı, bağlama, ağ arayüzü, güvenlik duvarı kuralı veya systemd scope'u kalmadı.
+
+**Kapsam sınırı.** Şunlar denenmedi:
+
+- Gerçek Docker: imaj derleme, konteynerler, loop seçimi ve `SYS_PTRACE`.
+- Gerçek nmap, Chrome/Selenium ve RouterSploit.
+- Panelden başlatılan gerçek koşu, boot modu ve gerçek `install.sh` kurulumu.
+- DHCP/user-network ve mipsel imajları, paralel emülasyonlar ve gerçekten eski bir sürümle oluşturulmuş imaj.
+
 ## Dokuz bulgunun doğrulanması
 
 WSL üzerinde `0caa4e8` tabanına yerel değişiklikler uygulandı. Bu koşuda çalışma kopyasındaki GUI dosyaları da kapsama alındı. Ana Linux paketinde 2.924 test geçti. Yönetici yetkisi isteyen iki kota testi özel bağlama alanında, iki Scrapy testi ayrı Python ortamında geçti. Toplam **2.928 farklı test** geçti. Son GUI, yapılandırma ve NVRAM değişikliklerinden sonra ilgili testler yeniden çalıştırıldı. Tekrarlar toplama dahil edilmedi. Son kopyadaki kod ve test dosyaları çalışma diziniyle bayt düzeyinde karşılaştırıldı.
@@ -964,6 +1016,8 @@ Kod: `firmae/hwserial.py` + `firmae/hwprofile.py` (6.2, komut satırı izi), `fi
 
 **S7 — bayrak başına kanıt (daraltılmış mod).** Varsayılan: `--cap-add SYS_ADMIN --cap-add NET_ADMIN --device /dev/loop-control --device /dev/net/tun --device-cgroup-rule 'b 7:* rmw'` (`--privileged` ve `-v /dev:/dev` yok).
 
+> **Güncel bayraklar farklıdır.** Tablo 18 Kasım'daki seti ölçer. Güncel ana konteyner `/dev/loop-control` ve `b 7:*` yerine yalnızca seçilen loop numarasının iznini alır. `SYS_PTRACE` ve `no-new-privileges` eklendi, `NET_BIND_SERVICE` ve `AUDIT_WRITE` kaldırıldı, `FIRMAE_DOCKER_PRIVILEGED=1` reddedilir. Güncel set için bayrak başına ölçüm yapılmadı. Ayrıntı: [S7](SECURITY.md).
+
 Her bayrak, çalışan gerçek bir konteynerde (fcore:24.04, Docker Desktop/WSL2, 2026-11-18) sırayla çıkarılarak ölçüldü. Her turda şunlar denendi: 64 MB imaj, fdisk, add_partition, mkfs.ext2, mount, imaj içinde mknod+chroot, umount, e2fsck, tunctl, VLAN, ip addr, iptables/ip6tables ekle/sil, QEMU'nun TAP açması.
 
 | Bayrak | Amaç (`docker-helper.py` `NARROW_FLAGS` yorumlarından) | Bayrak olmadan ölçülen hata |
@@ -977,7 +1031,7 @@ Her bayrak, çalışan gerçek bir konteynerde (fcore:24.04, Docker Desktop/WSL2
 
 Varsayılan Docker yetenekleri üzerine notlar: `MKNOD` Docker'ın varsayılan yetenekleri arasındadır ve gereklidir (`--cap-drop MKNOD` → `mknod: /dev/loop2: Operation not permitted`); `NET_RAW` ping için varsayılan bırakıldı; `SYS_CHROOT` varsayılanı makeImage'in chroot'unda kullanılır. Docker Desktop'ta AppArmor seçeneği gerekmedi (daemon SecurityOptions: seccomp builtin, cgroupns).
 
-`FIRMAE_DOCKER_PRIVILEGED=1` eski bayrakları geri getirir; AppArmor etkin daemon'larda daraltılmış mod `FIRMAE_DOCKER_APPARMOR=unconfined` olmadan reddedilir.
+`FIRMAE_DOCKER_PRIVILEGED=1` o tarihte eski bayrakları geri getiriyordu; AppArmor etkin daemon'larda daraltılmış mod `FIRMAE_DOCKER_APPARMOR=unconfined` olmadan reddedilir.
 
 **Docker modu gerçek koşu (`-ec`).**
 
