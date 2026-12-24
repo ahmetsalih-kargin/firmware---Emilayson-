@@ -28,8 +28,9 @@ EXPLOIT_DIR="$LOG_DIR/exploits"
 mkdir -p "$LOG_DIR"
 mkdir -p "$EXPLOIT_DIR"
 
-# One "<step> <exit code>" line per step, so a failed step can be told apart
-# (the `result` file below is written unconditionally).
+# One "<step> <exit code>" line per step; the `result` file is derived from them:
+# "true" (every step succeeded), "partial" (some failed) or "false" (all failed).
+rm -f "$LOG_DIR/result"
 : > "$LOG_DIR/steps"
 record_step() {
     echo "$1 $2" >> "$LOG_DIR/steps"
@@ -78,8 +79,11 @@ record_step fuzzer_bof "$rc"
 echo '[*] rsf'
 if [ -f routersploit/rsf.py ]; then
     rc=0
-    # subshell: a failing cd/rsf must not stop the script or change its directory
-    (cd routersploit && timeout --preserve-status --signal SIGINT 600 ./rsf.py "$TARGET" > "$LOG_DIR/rsf" 2>&1) || rc=$?
+    # subshell: a failing cd/rsf must not stop the script or change its directory.
+    # rsf writes routersploit.log to its working directory; the checkout is
+    # read-only in Docker mode. It finds its modules next to rsf.py.
+    RSF="$PWD/routersploit/rsf.py"
+    (cd "$LOG_DIR" && timeout --preserve-status --signal SIGINT 600 "$RSF" "$TARGET" > "$LOG_DIR/rsf" 2>&1) || rc=$?
 else
     echo "[!] routersploit/rsf.py not found (empty git submodule?), skipping rsf"
     echo "routersploit/rsf.py not found, rsf skipped" > "$LOG_DIR/rsf"
@@ -87,4 +91,11 @@ else
 fi
 record_step rsf "$rc"
 echo '[*] analyzer finished'
-echo true > "${LOG_DIR}/result"
+if ! grep -qv ' 0$' "$LOG_DIR/steps"; then
+    RESULT=true
+elif grep -q ' 0$' "$LOG_DIR/steps"; then
+    RESULT=partial
+else
+    RESULT=false
+fi
+echo "$RESULT" > "${LOG_DIR}/result"

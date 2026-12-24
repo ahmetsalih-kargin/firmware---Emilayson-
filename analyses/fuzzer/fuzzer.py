@@ -97,10 +97,12 @@ def readHTML(filepath):
 
 
 def image_dir():
-    """Directory the image is extracted to (relative to the analyses/ cwd)."""
+    """Directory the image is extracted to: below scratch/<IID>, because the
+    checkout is read-only in Docker mode. Relative to the cwd, so that the path
+    checks in get_information (".htm", ".js") never match FirmAE's own location."""
     if not str(IID).isdigit():
         raise ValueError("invalid image id: %r" % (IID,))
-    return "./{}".format(IID)
+    return os.path.relpath(os.path.join(LOG_DIR, "fuzzer_image"))
 
 
 def preprocess():

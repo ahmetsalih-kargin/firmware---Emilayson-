@@ -127,7 +127,7 @@ def test_parse_hnap_set(line, expected):
 
 
 def test_get_information_skips_non_utf8_files(tmp_path, monkeypatch):
-    root = tmp_path / "1"
+    root = tmp_path / "log" / "fuzzer_image"
     (root / "www" / "hnap").mkdir(parents=True)
     (root / "www" / "bad.htm").write_bytes(b"action=\xff\xfe<form action='/x'>")
     (root / "www" / "bad.js").write_bytes(b"result_xml.Set \xff\xfe")
@@ -136,6 +136,7 @@ def test_get_information_skips_non_utf8_files(tmp_path, monkeypatch):
     (root / "www" / "good.js").write_text('result_xml.Set("p/Mode", "DENY", 1);\nresult_xml.Set("p/Ok", "Disable");')
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(fuzzer, "IID", "1")
+    monkeypatch.setattr(fuzzer, "LOG_DIR", str(tmp_path / "log"))
     monkeypatch.setattr(fuzzer, "key_value_map", {})
     cgi_map, hnap_map, ssdp, action_map = fuzzer.get_information()
     assert hnap_map == {}
@@ -224,19 +225,53 @@ def test_extract_image_does_not_restore_owner_or_permissions(tmp_path, monkeypat
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(fuzzer, "IID", "7")
+    monkeypatch.setattr(fuzzer, "LOG_DIR", str(tmp_path / "log"))
     monkeypatch.setattr(fuzzer.subprocess, "run", fake_run)
     fuzzer.extract_image()
     argv = seen["argv"]
     assert argv[0] == "tar"
     assert "--no-same-owner" in argv and "--no-same-permissions" in argv
-    assert argv[argv.index("-C") + 1] == "./7"
+    assert argv[argv.index("-C") + 1] == os.path.join("log", "fuzzer_image")
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a non-root POSIX user")
+def test_image_is_extracted_below_scratch_with_a_read_only_checkout(tmp_path, monkeypatch):
+    """Docker mode mounts the project read-only except scratch/ and images/. The
+    checkout's own path must not reach the ".htm"/".js" checks on file paths."""
+    proj = tmp_path / "my.js.htm"
+    ana, log = proj / "analyses", proj / "scratch" / "7" / "analysis_log"
+    for d in (ana, log, proj / "images", tmp_path / "tree" / "www"):
+        d.mkdir(parents=True)
+    (tmp_path / "tree" / "www" / "a.cgi").write_text("x")
+    subprocess.run(["tar", "czf", str(proj / "images" / "7.tar.gz"), "-C", str(tmp_path / "tree"), "."],
+                   check=True)
+    monkeypatch.chdir(ana)
+    monkeypatch.setattr(fuzzer, "IID", "7")
+    monkeypatch.setattr(fuzzer, "LOG_DIR", str(log))
+    ana.chmod(0o555)
+    try:
+        fuzzer.extract_image()
+        assert (log / "fuzzer_image" / "www" / "a.cgi").read_text() == "x"
+        assert os.listdir(ana) == []
+        assert "my.js.htm" not in fuzzer.image_dir()
+        fuzzer.clear_image()
+        assert os.listdir(log) == []
+    finally:
+        ana.chmod(0o755)
+
+
+def test_image_dir_still_rejects_an_invalid_image_id(monkeypatch):
+    monkeypatch.setattr(fuzzer, "LOG_DIR", "log")
+    monkeypatch.setattr(fuzzer, "IID", "../7")
+    with pytest.raises(ValueError):
+        fuzzer.image_dir()
 
 
 # ---------------------------------------------------------------- shell script
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs bash")
 class TestAnalysesAll:
-    def _setup(self, tmp_path, rsf=None, fuzzer_rc=0):
+    def _setup(self, tmp_path, rsf=None, fuzzer_rc=0, init_rc=3, nmap_rc=0):
         w = tmp_path / "w"
         (w / "fuzzer").mkdir(parents=True)
         (tmp_path / "bin").mkdir()
@@ -245,7 +280,7 @@ class TestAnalysesAll:
         (w / "firmae.config").write_text('get_scratch() { echo "%s/scratch/$1"; }\n' % tmp_path)
         shutil_copy = (REPO / "analyses" / "analyses_all.sh").read_bytes()
         (w / "analyses_all.sh").write_bytes(shutil_copy)
-        for name, body in [("initializer.py", "exit 3"), ("nmap.sh", "exit 0"),
+        for name, body in [("initializer.py", "exit %d" % init_rc), ("nmap.sh", "exit %d" % nmap_rc),
                            ("fuzzer/fuzzer.py", 'echo "$#" >> "%s/argc"; exit %d' % (tmp_path, fuzzer_rc))]:
             p = w / name
             p.write_text("#!/bin/bash\n%s\n" % body)
@@ -268,7 +303,7 @@ class TestAnalysesAll:
         w = self._setup(tmp_path)
         res, log = self._run(w, tmp_path)
         assert res.returncode == 0, res.stderr
-        assert (log / "result").read_text() == "true\n"
+        assert (log / "result").read_text() == "partial\n"
         steps = (log / "steps").read_text().splitlines()
         assert steps == ["initializer 3", "nmap 0", "fuzzer_ci 0", "fuzzer_bof 0", "rsf 127"]
         assert "rsf.py not found" in res.stdout
@@ -277,7 +312,7 @@ class TestAnalysesAll:
         w = self._setup(tmp_path, rsf="exit 5", fuzzer_rc=2)
         res, log = self._run(w, tmp_path)
         assert res.returncode == 0, res.stderr
-        assert (log / "result").read_text() == "true\n"
+        assert (log / "result").read_text() == "partial\n"
         steps = (log / "steps").read_text().splitlines()
         assert "fuzzer_ci 2" in steps and "fuzzer_bof 2" in steps and "rsf 5" in steps
 
@@ -287,3 +322,42 @@ class TestAnalysesAll:
         assert res.returncode == 0, res.stderr
         assert (tmp_path / "argc").read_text().split() == ["6", "6"]
         assert "rsf 0" in (log / "steps").read_text().splitlines()
+
+    @pytest.mark.parametrize("init_rc, nmap_rc, fuzzer_rc, rsf_rc, result", [
+        (0, 0, 0, 0, "true"), (0, 0, 0, 10, "partial"), (10, 0, 0, 0, "partial"),
+        (1, 1, 1, 0, "partial"), (1, 1, 1, 100, "false"),
+    ])
+    def test_result_is_derived_from_the_steps(self, tmp_path, init_rc, nmap_rc, fuzzer_rc, rsf_rc, result):
+        w = self._setup(tmp_path, rsf="exit %d" % rsf_rc, fuzzer_rc=fuzzer_rc, init_rc=init_rc, nmap_rc=nmap_rc)
+        res, log = self._run(w, tmp_path)
+        assert res.returncode == 0, res.stderr
+        assert (log / "result").read_text() == result + "\n"
+
+    def test_interrupted_analysis_leaves_no_result_of_an_earlier_run(self, tmp_path):
+        w = self._setup(tmp_path, rsf="exit 0")
+        log = tmp_path / "scratch" / "5" / "analysis_log"
+        log.mkdir(parents=True)
+        (log / "result").write_text("true\n")
+        (w / "nmap.sh").write_text("#!/bin/bash\nkill -KILL $PPID\n")
+        res, _ = self._run(w, tmp_path)
+        assert res.returncode != 0
+        assert not (log / "result").exists()
+
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores the read-only mode")
+    def test_rsf_runs_in_a_writable_directory(self, tmp_path):
+        """rsf.py opens routersploit.log in its working directory at import time;
+        the checkout is read-only in Docker mode."""
+        w = self._setup(tmp_path, rsf='echo log > routersploit.log || exit 9; echo "target $1"', init_rc=0)
+        (w / "routersploit").chmod(0o555)
+        w.chmod(0o555)
+        try:
+            res, log = self._run(w, tmp_path)
+        finally:
+            w.chmod(0o755)
+            (w / "routersploit").chmod(0o755)
+        assert res.returncode == 0, res.stderr
+        assert (log / "steps").read_text().splitlines()[-1] == "rsf 0"
+        assert (log / "result").read_text() == "true\n"
+        assert (log / "routersploit.log").read_text() == "log\n"
+        assert (log / "rsf").read_text() == "target 192.0.2.1\n"
+        assert not (w / "routersploit" / "routersploit.log").exists()

@@ -79,7 +79,7 @@ def test_install_sh_detects_pep668_before_the_first_pip(repo_root):
     # every pip call outside the guard block goes through the pip_user / pip_root helpers
     outside = (repo_root / "install.sh").read_text().replace(pep668_block(repo_root), "")
     assert "-m pip" not in outside
-    assert len(re.findall(r"^(pip_user|pip_root) install", outside, re.M)) == 6
+    assert len(re.findall(r"^(pip_user|pip_root) install", outside, re.M)) == 7
     assert "sys.prefix==sys.base_prefix" in "\n".join(lines)          # not blocked inside a venv
 
 
@@ -93,6 +93,36 @@ def test_install_sh_postgres_is_started_before_the_psql_steps(repo_root):
     assert start < index_of(lines, "/etc/init.d/postgresql restart")       # the final restart stays
     text = (repo_root / "install.sh").read_text()
     assert "does not listen on 172.17.0.1" in text
+
+
+def test_socat_for_the_serial_console_is_installed(repo_root):
+    # debug.py connects to the serial console with it
+    lines = code_lines(repo_root / "install.sh")
+    assert "socat" in lines[index_of(lines, "apt install -y busybox-static")].split()
+    lines = code_lines(repo_root / "core" / "Dockerfile")
+    assert "socat" in lines[index_of(lines, "apt-get install -y socat")].split()
+
+
+def test_selenium_is_installed_system_wide(repo_root, tmp_path):
+    """initializer.py runs as firmae-browser with its own HOME: a copy in the
+    installer's ~/.local (pip_user) does not exist for it."""
+    lines = code_lines(repo_root / "install.sh")
+    first = index_of(lines, "selenium")
+    script = 'pip_root() { printf "%s\\n" "$@"; return "$RC"; }\n' + "\n".join(lines[first:first + 2]) + "\necho next"
+
+    def block(requirements, rc=0):
+        (tmp_path / "requirements.txt").write_text(requirements)
+        res = subprocess.run(["bash", "-c", script], cwd=str(tmp_path), env=dict(os.environ, RC=str(rc)),
+                             capture_output=True, text=True)
+        return res.returncode, res.stdout.splitlines()
+    text = (repo_root / "requirements.txt").read_text()
+    pin = [l for l in text.splitlines() if l.startswith("selenium")]
+    # shadows the apt copies of the dependencies instead of removing them
+    args = ["install", "--ignore-installed", "-c", "./requirements.txt"] + pin
+    assert len(pin) == 1 and block(text) == (0, args + ["next"])
+    assert block(text, rc=1) == (1, args)
+    # `pip install ""` would succeed without installing anything
+    assert block(text.replace(pin[0], "")) == (1, []) == block(text.replace(pin[0], "selenium"))
 
 
 def test_host_uses_verified_install_sources(repo_root):

@@ -107,6 +107,12 @@ browser_prepare() {
         browser_cleanup
         return 126
     fi
+    # packages in the installer's or root's ~/.local are not visible to this account
+    if ! browser_as python3 -c 'from selenium import webdriver' >/dev/null 2>&1; then
+        browser_fail "python3 cannot import selenium as that user; install it system-wide: sudo python3 -m pip install selenium (version and options: install.sh)"
+        browser_cleanup
+        return 1
+    fi
     return 0
 }
 

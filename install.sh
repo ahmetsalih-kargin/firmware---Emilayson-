@@ -93,7 +93,7 @@ sudo /etc/init.d/postgresql restart
 sudo apt install -y libpq-dev
 pip_user install psycopg2 psycopg2-binary
 
-sudo apt install -y busybox-static bash-static fakeroot dmsetup kpartx netcat-openbsd nmap python3-psycopg2 snmp uml-utilities util-linux vlan iptables
+sudo apt install -y busybox-static bash-static fakeroot dmsetup kpartx netcat-openbsd nmap python3-psycopg2 snmp socat uml-utilities util-linux vlan iptables
 
 # BEGIN unprivileged-users
 # Separate the guest processes from the privileged host setup.
@@ -123,6 +123,12 @@ sudo apt install -y python3-magic unrar || exit 1
 sudo apt install -y python3-bs4
 sudo apt install -y gnupg ca-certificates || exit 1
 sudo bash core/install-chrome.sh || exit 1
+# initializer.py runs as firmae-browser, which does not see the packages that
+# pip_user puts into the installer's ~/.local. Same pins as requirements.txt.
+# --ignore-installed, as in core/Dockerfile: the dependencies go to /usr/local, in
+# front of the apt copies; pip would else try to remove an apt copy that is too old
+selenium_pin=$(grep -oE '^selenium==[0-9.]+' ./requirements.txt) || exit 1
+pip_root install --ignore-installed -c ./requirements.txt "$selenium_pin" || exit 1
 pip_user install -r ./analyses/routersploit/requirements.txt
 ( cd ./analyses/routersploit && patch -p1 < ../routersploit_patch )
 

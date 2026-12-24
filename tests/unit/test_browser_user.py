@@ -41,6 +41,12 @@ exit 1
 """
 PKILL_STUB = '#!/bin/bash\necho "$*" >> "%s/pkill_calls"\n'
 
+# the import check of browser_prepare; selenium is not needed for these tests
+PYTHON_STUB = """#!/bin/bash
+if [ -e "%s/no_selenium" ]; then echo "ModuleNotFoundError: No module named 'selenium'" >&2; exit 1; fi
+[ "$*" = "-c from selenium import webdriver" ]
+"""
+
 
 @pytest.fixture
 def tree(repo_root, tmp_path):
@@ -54,6 +60,7 @@ def tree(repo_root, tmp_path):
              ana / "fuzzer" / "fuzzer.py": "#!/bin/bash\nexit 0\n",
              tmp_path / "bin" / "sleep": "#!/bin/bash\nexit 0\n",
              tmp_path / "bin" / "setpriv": SETPRIV_STUB,
+             tmp_path / "bin" / "python3": PYTHON_STUB % (tmp_path / "log"),
              tmp_path / "bin" / "pgrep-stub": PGREP_STUB % (tmp_path / "log"),
              tmp_path / "bin" / "pkill-stub": PKILL_STUB % (tmp_path / "log")}
     for p, body in stubs.items():
@@ -110,9 +117,10 @@ def test_set_runs_only_the_initializer_through_setpriv(tree):
     assert steps["initializer"] == "0" and steps["nmap"] == "0" and steps["fuzzer_ci"] == "0"
     calls = setpriv_calls(tree)
     prefix = "--reuid=%d --regid=%d --init-groups --no-new-privs -- env -i " % (ME.pw_uid, ME.pw_gid)
-    assert len(calls) == 2 and all(c.startswith(prefix) for c in calls)
+    assert len(calls) == 3 and all(c.startswith(prefix) for c in calls)
     assert calls[0].endswith("test -r ./initializer.py -a -x ./initializer.py")
-    assert calls[1].endswith("./initializer.py dlink 192.168.0.1")
+    assert calls[1].endswith("python3 -c from selenium import webdriver")
+    assert calls[2].endswith("./initializer.py dlink 192.168.0.1")
     env = dict(l.split("=", 1) for l in (tree / "log" / "initializer_env").read_text().splitlines()
                if "=" in l and not l.startswith("args="))
     run_dir = env["HOME"]
@@ -165,6 +173,17 @@ def test_inaccessible_initializer_is_reported(tree):
     os.chmod(str(tree / "proj" / "analyses" / "initializer.py"), 0)
     res, steps, _ = run_all(tree, FIRMAE_BROWSER_USER=ME.pw_name)
     assert steps["initializer"] == "126" and "must be accessible" in res.stdout
+    assert os.listdir(str(tree / "bbase")) == []
+
+
+def test_selenium_that_the_user_cannot_import_is_reported(tree):
+    """pip without root installs into ~/.local, which this user does not see."""
+    (tree / "log" / "no_selenium").write_text("")
+    res, steps, _ = run_all(tree, FIRMAE_BROWSER_USER=ME.pw_name)
+    assert steps["initializer"] == "1" and steps["nmap"] == "0"
+    assert "cannot import selenium" in res.stdout and "never as root" in res.stdout
+    assert "pip install" in res.stdout
+    assert not (tree / "log" / "initializer_env").exists()        # not run at all
     assert os.listdir(str(tree / "bbase")) == []
 
 
