@@ -17,6 +17,7 @@ import sys
 import pytest
 
 from emulation_world import World
+from firmae import check
 from scripts import makeNetwork as mn
 
 pytestmark = pytest.mark.linux
@@ -171,6 +172,22 @@ def test_qemu_pid_is_qemu_so_cleanup_stops_it(make_world):
     sd_pid = re.match(r"systemd-run pid=([0-9]+) ", [c for c in calls if c.startswith("systemd-run")][0]).group(1)
     assert "qemu start %s" % sd_pid in calls
     assert out.rstrip().endswith("Done!")
+
+
+@pytest.mark.parametrize("limits", [{"FIRMAE_QEMU_MEM_MAX": "64M"}, {"FIRMAE_QEMU_TASKS_MAX": "64"}, {}])
+def test_qemu_killed_under_a_memory_limit_is_said_in_the_log(make_world, limits):
+    """The kernel's OOM killer sends SIGKILL; firmae/check.py looks for the line."""
+    world = make_world()
+    world.stub("qemu-system-mipsel", 'echo "qemu start $$" >> "$LOG"; kill -9 $$')
+    p, out, calls = run(world, MIPS_TAP[1](), **limits)
+    assert p.returncode == 0 and any(c.startswith("qemu start") for c in calls), out
+    pattern = check.KNOWN_CAUSES[1][0]
+    assert bool(pattern.search(out.encode())) == ("FIRMAE_QEMU_MEM_MAX" in limits), out
+    assert out.rstrip().endswith("Done!")
+    # ended by itself: nothing to report
+    world.stub("qemu-system-mipsel", "exit 1")
+    p, out, _ = run(world, MIPS_TAP[1](), **limits)
+    assert p.returncode == 0 and not pattern.search(out.encode()), out
 
 
 def test_single_limit(make_world):

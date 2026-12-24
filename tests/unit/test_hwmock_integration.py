@@ -438,10 +438,10 @@ def infer(tmp_path, monkeypatch, firmae_env):
             calls.append("inferDefault")
             return 0, False
         calls.append(("emulate", argv[1:]))
+        (t / "qemu.initial.serial.log").write_bytes(
+            (_log_line("__inet_insert_ifa[PID: 1 (ip)]: device:eth0 ifa:0x0100a8c0") + "\n").encode())
         return 0, True
     monkeypatch.setattr(mn, "run_with_timeout", emulate)
-    (t / "qemu.initial.serial.log").write_bytes(
-        (_log_line("__inet_insert_ifa[PID: 1 (ip)]: device:eth0 ifa:0x0100a8c0") + "\n").encode())
     (t / "image/etc/rcS").write_bytes(b"#!/bin/sh\n")
     (t / "image/firmadyne/preInit.sh").write_bytes(b"#!/firmadyne/sh\n")
     return t, host, calls, st, monkeypatch

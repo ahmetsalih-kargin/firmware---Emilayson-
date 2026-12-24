@@ -71,6 +71,9 @@ HOSTFWD_PORT_MAX = 19999
 HOSTFWD_BLOCK = 40
 HOSTFWD_FILE = "hostfwd"   # scratch/<IID>/hostfwd: "<proto> <guest port> <host port>" per line
 INFER_DEFAULT_TIMEOUT = 600   # seconds for scripts/inferDefault.py
+# exit codes of firmae/qemu.py when it did not start QEMU (firmae/errors.py):
+# USAGE, invalid FIRMAE_QEMU_* value; PRIVILEGE, no firmae-qemu account or limits
+QEMU_REFUSED = (2, 3)
 MAX_WARNINGS = 5        # per parser call, so a flood of bad lines cannot flood the log
 _THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
 
@@ -385,7 +388,8 @@ def openImageFile(path, mode):
 #   GEN_FIRMAE_NET=true|false       FIRMAE_NET when makeNetwork.py ran (the
 #                                   host side of a VLAN and the guest route
 #                                   depended on it at generation time)
-#   NET=<host ip> <guest ip> <vlan id|->   per network j: TAP tap<IID>_<j>
+#   NET=<host ip> <guest ip> <vlan id|->   per network j: TAP <prefix><j>
+#                                   (<prefix>: tap_prefix in firmae.config)
 #   NIC=tap <j> | NIC=socket <port> | NIC=user [fwd]   per QEMU NIC i, in order
 #   HOSTFWD=<tcp|udp> <guest port> <host port>   rules of the one "user fwd" NIC
 #
@@ -822,13 +826,14 @@ def _nicDevice(arch):
 def nicArgs(arch, i, nic, hostfwd=()):
     """QEMU arguments of NIC i as scripts/emulate.sh builds them. nic is a
     record of nicLayout(); hostfwd the rules of a ("user", True) NIC.
-    ${TAPDEV_<j>} stands for the TAP device of network j (tap<IID>_<j>)."""
+    ${TAPDEV_<j>} stands for the TAP device of network j (its name:
+    tap_prefix in firmae.config, then j)."""
     kind = nic[0]
     head = "-device %s,netdev=net%d -netdev " % (_nicDevice(arch), i)
     if kind == "socket":
         return head + "socket,id=net%d,listen=127.0.0.1:%d" % (i, nic[1])
     if kind == "tap":
-        return head + "tap,id=net%d,ifname=${TAPDEV_%d},script=no" % (i, nic[1])
+        return head + "tap,id=net%d,ifname=${TAPDEV_%d},script=no,downscript=no" % (i, nic[1])
     # user network dhcp server
     # ICMP cannot be forwarded; check_emulation.sh probes the web ports.
     # restrict=on: the guest cannot reach the host or the outside world
@@ -1423,10 +1428,15 @@ def inferNetwork(iid, arch, endianness, init):
     # group gets SIGINT (as with the old `timeout --signal SIGINT`), SIGKILL 15 s
     # later if it is still there; on Ctrl-C/SIGTERM the group is stopped before
     # we exit. stdout is discarded, stderr goes to makeNetwork.log, as before.
+    serialLog = "%s/qemu.initial.serial.log" % targetDir
+    removeStateFile(serialLog)       # an earlier run's log must not be parsed as this one's
     rc, timedOut = run_with_timeout(
         ["%s/run.%s.sh" % (SCRIPTDIR, arch + endianness), str(iid), qemuInitValue],
         TIMEOUT, stdout=subprocess.DEVNULL)
     print("[*] initial emulation ended (%s, exit %s)" % ("timeout" if timedOut else "exited", rc))
+    if not timedOut and rc in QEMU_REFUSED:
+        sys.exit("Error: firmae/qemu.py refused to start the initial emulation (exit %d); "
+                 "its message is above" % rc)
 
     loopFile = mountImage(targetDir)
     try:
@@ -1444,7 +1454,11 @@ def inferNetwork(iid, arch, endianness, init):
     finally:
         umountImage(targetDir, loopFile)
 
-    data = readLimited("%s/qemu.initial.serial.log" % targetDir)
+    try:
+        data = readLimited(serialLog)
+    except FileNotFoundError:
+        sys.exit("Error: the initial emulation left no serial log %s (run.%s.sh exit %s); "
+                 "its message is above" % (serialLog, arch + endianness, rc))
 
     ports = findPorts(data, endianness)
 

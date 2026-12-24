@@ -57,8 +57,11 @@ def test_the_data_gives_the_phase0_values(name, arch, end, read_fixture, firmae_
                       ("net_interface", "net_interface")):
         assert 'echo "%s" > ${WORK_DIR}/image/firmadyne/%s\n' % (spec[key], path) in old
     assert " %s rw debug " % spec["qemu_init"] in old
-    # the NIC arguments: those of the old QEMU line, without the trailing " &"
+    # the NIC arguments: those of the old QEMU line, without the trailing " &";
+    # new: downscript=no (without it QEMU starts /etc/qemu-ifdown at exit)
     old_net = [l for l in old.splitlines() if "-netdev" in l][-1].strip()[:-2]
+    assert old_net.count(",script=no") == 1 and "downscript" not in old_net
+    old_net = old_net.replace(",script=no", ",script=no,downscript=no")
     assert mn.renderNics(spec["arch"], spec["nics"], spec["hostfwd"]) == old_net
     for (host_ip, guest_ip, vlan) in spec["nets"]:
         assert "sudo ip addr add %s/24 dev ${HOSTNETDEV_0}" % host_ip in old
@@ -105,7 +108,7 @@ def test_placeholder_nics_listen_on_loopback_in_a_per_image_port_range(firmae_en
     net = [("192.168.0.1", "eth0", None, None, "br0")]
     out = mn.qemuNetworkConfig("mips", net, False, [], iid=7)
     assert out == (
-        "-device e1000,netdev=net0 -netdev tap,id=net0,ifname=${TAPDEV_0},script=no "
+        "-device e1000,netdev=net0 -netdev tap,id=net0,ifname=${TAPDEV_0},script=no,downscript=no "
         "-device e1000,netdev=net1 -netdev socket,id=net1,listen=127.0.0.1:20029 "
         "-device e1000,netdev=net2 -netdev socket,id=net2,listen=127.0.0.1:20030 "
         "-device e1000,netdev=net3 -netdev socket,id=net3,listen=127.0.0.1:20031")

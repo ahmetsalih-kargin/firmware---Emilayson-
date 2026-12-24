@@ -729,3 +729,24 @@ def test_container_only_uses_its_assigned_loop(repo_root, tmp_path, minor):
     res = cfg(repo_root, pre + '_attach_partition_loop "%s"; echo rc=$?' % img, env=env, extra_path=bindir)
     assert res.stdout.split() == (["/dev/loop9999", "rc=0"] if minor == "9999" else ["rc=1"])
     assert not any("--find" in line for line in logged(log))
+
+
+@pytest.mark.parametrize("busy_passes,rc", [(0, 0), (4, 0), (5, 1)])
+def test_an_assigned_loop_that_is_still_busy_is_waited_for_but_never_reconfigured(
+        repo_root, tmp_path, busy_passes, rc):
+    """The previous detach can finish lazily (/sys/block/loopN/loop goes away
+    a moment later); the stage failed at once."""
+    pre, env, bindir, log, img = node_env(tmp_path)
+    attach_stubs(bindir, log)
+    busy = tmp_path / "sys/block/loop9999/loop"
+    if busy_passes:
+        busy.mkdir()
+    # every pass that finds it busy sleeps once; the n-th sleep ends the old use
+    stub(bindir, "sleep", 'echo "sleep $*" >> %s; [ $(grep -c ^sleep %s) -lt %d ] || rmdir %s 2> /dev/null; exit 0'
+         % (log, log, busy_passes, busy))
+    env["FIRMAE_LOOP_MINOR"] = "9999"
+    res = cfg(repo_root, pre + '_attach_partition_loop "%s"; echo rc=$?' % img, env=env, extra_path=bindir)
+    assert res.stdout.split()[-1] == "rc=%d" % rc
+    calls = logged(log)
+    assert calls[:busy_passes] == ["sleep 0.2"] * busy_passes       # nothing touched while busy
+    assert [l for l in calls if l.startswith("losetup")] == ([] if rc else [ATTACH % img])

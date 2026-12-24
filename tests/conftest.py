@@ -74,10 +74,11 @@ IPTABLES_STUB = r'''#!/bin/bash
 # "<tool> <chain> <spec>"), logs every call to $LOG, never touches a real firewall.
 tool=$(basename "$0")
 echo "$tool $*" >> "$LOG"
+[ "$1" = -w ] && shift 2
 op=$1; shift
 case "$op" in
   -I) chain=$1; shift
-      if [ -n "${IPT_FAIL_FORWARD:-}" ] && [ "$chain" = FORWARD ]; then exit 4; fi
+      if [ -n "${IPT_FAIL_FORWARD:-}" ] && [ "$chain" = FORWARD ]; then printf '%s\n' "${IPT_MESSAGE:-}" >&2; exit 4; fi
       echo "$tool $chain $*" >> "$IPT_STATE"; exit 0;;
   -D) chain=$1; shift
       line="$tool $chain $*"

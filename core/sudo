@@ -1,1 +1,4 @@
-$@
+#!/bin/sh
+# sudo in the Docker image, where everything already runs as root (Dockerfile:
+# /usr/bin/sudo). Takes a command only, none of sudo's options.
+exec "$@"

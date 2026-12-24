@@ -15,7 +15,8 @@ import time
 
 import pytest
 
-from emulation_world import World
+from emulation_world import FAKE_QEMU, World
+from firmae import check, qemu
 from scripts import makeNetwork as mn
 
 pytestmark = pytest.mark.linux
@@ -127,9 +128,9 @@ def test_isolation_is_in_place_while_qemu_runs_and_gone_afterwards(world, how):
         p.send_signal(signal.SIGTERM)
     p.communicate(timeout=60)
     log = world.calls(firewall=True)
-    first_fw = next(i for i, c in enumerate(log) if c.startswith("iptables -I INPUT"))
+    first_fw = next(i for i, c in enumerate(log) if c.startswith("iptables -w 5 -I INPUT"))
     qemu = next(i for i, c in enumerate(log) if c.startswith("qemu start"))
-    removed = max(i for i, c in enumerate(log) if c.startswith("iptables -D FORWARD"))
+    removed = max(i for i, c in enumerate(log) if c.startswith("iptables -w 5 -D FORWARD"))
     assert first_fw < qemu < removed
     assert log.index(f"tunctl -t {world.prefix}0 -u %s" % USER) < first_fw
     assert world.rules.read_text() == ""
@@ -282,6 +283,64 @@ def test_failed_ipv6_setup_never_runs_qemu(world):
     p = world.start(QEMU_EXIT_AFTER="0.1")
     output, _ = p.communicate(timeout=60)
     assert p.returncode != 0 and "ip6tables" in output
+    assert check.KNOWN_CAUSES[0][0].search(output.encode())      # recognised by firmae/check.py
     assert not any(c.startswith("qemu start") for c in world.calls())
     assert world.rules.read_text() == ""
     assert f"tunctl -d {world.prefix}0" in world.calls()
+
+
+# ---------------------------------------------------------------- started as root
+
+SETPRIV = "/usr/bin/setpriv"
+
+
+def as_root(w, uid="990", gid="991", setpriv=SETPRIV):
+    """EUID is read-only in bash and the tests do not run as root: this world's
+    copy of emulate.sh compares 0 instead. `id` answers for firmae-qemu ("":
+    no such account)."""
+    script = w.root / "scripts" / "emulate.sh"
+    text = script.read_text()
+    assert text.count("(( EUID == 0 ))") == 2 and SETPRIV in text
+    script.write_text(text.replace("(( EUID == 0 ))", "(( 0 == 0 ))").replace(SETPRIV, setpriv))
+    w.stub("id", 'case "$*" in "-u firmae-qemu") N=%s;; "-g firmae-qemu") N=%s;; *) exec /usr/bin/id "$@";; esac\n'
+                 '[ -n "$N" ] || { echo "id: no such user" >&2; exit 1; }; echo "$N"' % (uid, gid))
+
+
+@pytest.mark.parametrize("arch,end,binary", [("mips", "el", "qemu-system-mipsel"), ("arm", "el", "qemu-system-arm")])
+def test_as_root_qemu_gives_up_its_privileges(world, monkeypatch, arch, end, binary):
+    world.install(mn.qemuCmd(1, [("192.168.0.1", "eth0", None, None, "br0")], [], "normal",
+                             arch, end, "rdinit=/firmadyne/preInit.sh", False))
+    world.stub(binary, 'echo "qemu $(grep NoNewPrivs /proc/self/status | tr -s "\\t" " ")" >> "$LOG"\n' + FAKE_QEMU)
+
+    def args():
+        world.log.unlink(missing_ok=True)
+        p = world.start(QEMU_EXIT_AFTER="0.3", QEMU_LOG_ARGS="1")
+        out, _ = p.communicate(timeout=60)
+        assert p.returncode == 0, out
+        assert "qemu env QEMU_AUDIO_DRV=%s ppid=%d" % ("none" if arch == "arm" else "unset", p.pid) in world.calls()
+        return next(c for c in world.calls() if c.startswith("qemu args ")), "qemu NoNewPrivs: 1" in world.calls()
+
+    unprivileged, no_new_privs = args()
+    assert not no_new_privs and "-runas" not in unprivileged and "-sandbox" not in unprivileged
+    as_root(world)
+    command, no_new_privs = args()                      # through the real setpriv
+    assert no_new_privs
+    assert command == unprivileged + (" -runas firmae-qemu -sandbox "
+                                      "on,obsolete=deny,spawn=deny,resourcecontrol=deny")
+    # exactly what firmae/qemu.py does for the initial emulation
+    monkeypatch.setattr(qemu.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(qemu, "check_guest_account", lambda: None)
+    initial = qemu.drop_guest_privileges(["QEMU", "ARG"])
+    assert initial[:initial.index("QEMU")] == [SETPRIV, "--no-new-privs", "--"]
+    assert command.endswith(" " + " ".join(initial[initial.index("ARG") + 1:]))
+
+
+@pytest.mark.parametrize("change", [{"uid": "0"}, {"gid": "0"}, {"uid": "", "gid": ""},
+                                    {"setpriv": "/nonexistent/setpriv"}])
+def test_as_root_nothing_is_touched_without_the_account_or_setpriv(world, change):
+    as_root(world, **change)
+    p = world.start(QEMU_EXIT_AFTER="0.3")
+    out, _ = p.communicate(timeout=60)
+    assert p.returncode == 3, out
+    assert "unprivileged firmae-qemu account and setpriv are required" in out
+    assert world.calls(firewall=True) == [] and not (world.work / "run").exists()

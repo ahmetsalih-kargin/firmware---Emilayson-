@@ -453,7 +453,9 @@ for (( i=0; i<${#NIC_KIND[@]}; i++ )); do
         socket)
             QEMU_NETWORK+=("socket,id=net${i},listen=127.0.0.1:${NIC_ARG[i]}");;
         tap)
-            QEMU_NETWORK+=("tap,id=net${i},ifname=${TAPDEV[${NIC_ARG[i]}]},script=no");;
+            # no ifup/ifdown scripts: start_net/stop_net do that, and with
+            # -sandbox spawn=deny QEMU is killed (SIGSYS) when it starts one
+            QEMU_NETWORK+=("tap,id=net${i},ifname=${TAPDEV[${NIC_ARG[i]}]},script=no,downscript=no");;
         user)
             # restrict=on: no way out for the guest; forwards on loopback only
             NETDEV="user,id=net${i},restrict=on"
@@ -468,7 +470,7 @@ done
 
 # QEMU runs in the background and we `wait` for it: bash does not run traps
 # while a foreground command is running, so Ctrl-C/SIGTERM reach cleanup()
-# immediately. Its exit status does not matter (was: `| true`). LIMIT_PREFIX
+# immediately. Its exit status does not end the script (was: `| true`). LIMIT_PREFIX
 # (empty unless FIRMAE_QEMU_* is set) execs QEMU in the same process, so
 # QEMU_PID is QEMU's PID either way; without it the two old lines run unchanged.
 echo -n "Starting emulation of firmware... "
@@ -494,5 +496,11 @@ else
     "${QEMU}" "${QEMU_ARGS[@]}" &
 fi
 QEMU_PID=$!
-wait ${QEMU_PID} || true
+QEMU_RC=0
+wait ${QEMU_PID} || QEMU_RC=$?
 QEMU_PID=""
+if [ ${QEMU_RC} -eq 137 ] && [ -n "${FIRMAE_QEMU_MEM_MAX:-}" ]; then
+    # SIGKILL: most likely the kernel's OOM killer (firmae/check.py looks for
+    # the start of this line in emulation.log; \n: "Starting emulation" has none)
+    printf '\nError: QEMU was killed (SIGKILL) while FIRMAE_QEMU_MEM_MAX=%s is set; the limit may be too low\n' "${FIRMAE_QEMU_MEM_MAX}" >&2
+fi

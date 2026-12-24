@@ -552,3 +552,7 @@ def test_qemu_privilege_drop_requires_a_real_service_user(monkeypatch):
         assert args[:5] == ["/usr/bin/setpriv", "--no-new-privs", "--", "qemu-system-arm", "-S"]
         assert args[5:8] == ["-runas", "firmae-qemu", "-sandbox"]
         assert "spawn=deny" in args[-1]
+    monkeypatch.setattr(qemu, "SETPRIV", "/nonexistent/setpriv")
+    with pytest.raises(qemu.QemuError, match="/nonexistent/setpriv is missing") as e:
+        qemu.drop_guest_privileges(["qemu-system-arm"])
+    assert e.value.code == 3

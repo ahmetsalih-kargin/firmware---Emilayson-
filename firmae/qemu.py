@@ -47,7 +47,11 @@ _QEMU_DISK = {"armel": "/dev/vda1", "mipseb": "/dev/sda1", "mipsel": "/dev/sda1"
 
 _NANDSIM = "nandsim.parts=64,64,64,64,64,64,64,64,64,64"
 
+GUEST_ACCOUNT = "firmae-qemu"        # runs the guest code (-runas)
+SETPRIV = "/usr/bin/setpriv"
+
 EXIT_FAILURE = 1            # what the old scripts exited with (set -e, usage, bad arch)
+EXIT_PRIVILEGE = 3          # ExitCode.PRIVILEGE: refused, QEMU not started
 EXIT_NOT_EXECUTABLE = 126   # as bash: found but not executable
 EXIT_NOT_FOUND = 127        # as bash: command not found
 
@@ -209,19 +213,35 @@ def _exec(argv, env):
         raise QemuError("%s: %s" % (argv[0], e.strerror or errno.errorcode.get(e.errno, "error")))
 
 
+def check_guest_account():
+    """What drop_guest_privileges needs as root, else QemuError with exit code 3:
+    an unprivileged firmae-qemu account and setpriv. Also the preflight of
+    firmae/__main__.py; scripts/emulate.sh makes the same checks."""
+    import pwd
+    fix = ("sudo useradd --system --user-group --no-create-home --home-dir /nonexistent "
+           "--shell /usr/sbin/nologin %s (Docker: rebuild the image with ./docker-init.sh; "
+           "README.md, section on updating an installation)" % GUEST_ACCOUNT)
+    try:
+        user = pwd.getpwnam(GUEST_ACCOUNT)
+    except KeyError:
+        raise QemuError("Missing %s account, QEMU must not run as root; create it: %s"
+                        % (GUEST_ACCOUNT, fix), EXIT_PRIVILEGE)
+    if user.pw_uid <= 0 or user.pw_gid <= 0:
+        raise QemuError("Invalid privileged %s account (uid %d, gid %d; both must be non-zero); "
+                        "delete it and recreate it: %s"
+                        % (GUEST_ACCOUNT, user.pw_uid, user.pw_gid, fix), EXIT_PRIVILEGE)
+    if not os.access(SETPRIV, os.X_OK):
+        raise QemuError("%s is missing or not executable; install the package util-linux" % SETPRIV,
+                        EXIT_PRIVILEGE)
+
+
 def drop_guest_privileges(argv):
     """Open privileged devices at startup, then run guest code as firmae-qemu."""
     if not hasattr(os, "geteuid") or os.geteuid() != 0:
         return argv
-    import pwd
-    try:
-        user = pwd.getpwnam("firmae-qemu")
-    except KeyError:
-        raise QemuError("Missing firmae-qemu account; update the installation", 3)
-    if user.pw_uid <= 0 or user.pw_gid <= 0:
-        raise QemuError("Invalid privileged firmae-qemu account", 3)
-    return ["/usr/bin/setpriv", "--no-new-privs", "--"] + argv + [
-        "-runas", "firmae-qemu", "-sandbox", "on,obsolete=deny,spawn=deny,resourcecontrol=deny"]
+    check_guest_account()
+    return [SETPRIV, "--no-new-privs", "--"] + argv + [
+        "-runas", GUEST_ACCOUNT, "-sandbox", "on,obsolete=deny,spawn=deny,resourcecontrol=deny"]
 
 
 def run_initial(arch, iid, qemu_init, root, environ=None, execute=_exec):

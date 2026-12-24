@@ -10,6 +10,7 @@ import subprocess
 
 import pytest
 
+from firmae import check
 
 pytestmark = pytest.mark.linux
 
@@ -96,8 +97,49 @@ def test_missing_iptables_is_fatal(world, tmp_path):
         pytest.skip("iptables lives in /usr/bin on this system")
     res = run("isolate_guest_network 7", PATH=strict_path)
     assert res.returncode != 0
-    assert "Error: guest network isolation NOT applied" in res.stderr
-    assert (root / "scratch/7/isolation").read_text().startswith("not applied")
+    assert "Error: guest network isolation NOT applied (iptables: not installed)" in res.stderr
+    assert (root / "scratch/7/isolation").read_text().startswith("not applied: iptables: not installed")
+
+
+def test_every_firewall_call_waits_a_bounded_time_for_the_xtables_lock(world):
+    """Legacy iptables, while Docker, say, holds the lock: without -w old
+    versions fail at once and 1.8.10 waits without a limit."""
+    root, run, state, log = world
+    assert run("isolate_guest_network 7 && unisolate_guest_network 7 && remove_legacy_network 7").returncode == 0
+    calls = log.read_text().splitlines()
+    assert {c.split()[3] for c in calls} == {"-I", "-D", "-L"}
+    assert all(c.split()[1:3] == ["-w", "5"] for c in calls), calls
+
+
+def test_the_tools_own_message_is_reported_bounded_and_printable(world):
+    root, run, state, _ = world
+    message = "Another app is currently holding the xtables lock"
+    res = run("isolate_guest_network 7", IPT_FAIL_FORWARD="1", IPT_MESSAGE=message)
+    assert res.returncode != 0
+    line = "Error: guest network isolation NOT applied (iptables: %s); refusing TAP emulation" % message
+    assert res.stderr.splitlines() == [line]
+    assert check.KNOWN_CAUSES[0][0].search(res.stderr.encode())       # what firmae/check.py looks for
+    assert (root / "scratch/7/isolation").read_text() == "not applied: iptables: %s\n" % message
+    res = run("isolate_guest_network 7", IPT_FAIL_FORWARD="1", IPT_MESSAGE="\x1b[31m\n" + "x" * 5000)
+    assert res.returncode != 0 and "\x1b" not in res.stderr
+    assert len(res.stderr.splitlines()) == 1 and 300 < len(res.stderr) < 450
+
+
+def test_legacy_rules_of_one_iid_are_removed_and_no_others(world):
+    """Versions before tap_prefix tagged the rules firmae:<IID> (tap<IID>_+)."""
+    root, run, state, _ = world
+    def legacy(iid):
+        return ["%s %s" % (tool, r.replace("-i {iid}+", "-i tap%s_+" % iid).format(iid=iid))
+                for tool in ("iptables", "ip6tables") for r in ("INPUT " + INPUT, "FORWARD " + FORWARD)]
+    assert run("isolate_guest_network 7").returncode == 0
+    current = rules(state)
+    # 7 twice, and once more half a set
+    state.write_text("\n".join(current + legacy(7) * 2 + legacy(7)[:1] + legacy(17) + legacy(77)) + "\n")
+    assert run("remove_legacy_network 7").returncode == 0
+    assert rules(state) == sorted(current + legacy(17) + legacy(77))
+    for bad in ("", ".", "7.*", "7 8"):
+        assert run('remove_legacy_network "$BAD"', BAD=bad).returncode != 0
+    assert rules(state) == sorted(current + legacy(17) + legacy(77))
 
 
 def test_release_emulation_removes_the_rules(world):
@@ -123,7 +165,7 @@ def test_emulate_sh_isolates_after_the_network_and_before_qemu(repo_root):
 def test_failed_ipv6_rolls_back_ipv4_and_refuses_to_start(world):
     root, run, state, _ = world
     res = run("ip6tables() { return 1; }; isolate_guest_network 7")
-    assert res.returncode != 0 and "ip6tables" in res.stderr
+    assert res.returncode != 0 and "ip6tables: failed without a message" in res.stderr
     assert rules(state) == []
     assert "ip6tables" in (root / "scratch/7/isolation").read_text()
 

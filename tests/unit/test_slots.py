@@ -456,6 +456,8 @@ def _as_root(monkeypatch, project):
     fake = _RootOs("os")
     fake.geteuid = lambda: 0
     monkeypatch.setattr(cli, "os", fake)
+    # the firmae-qemu preflight is tested in test_pipeline.py
+    monkeypatch.setattr(cli.qemu, "check_guest_account", lambda: None)
 
 
 @pytest.fixture
@@ -539,6 +541,7 @@ CHILD = textwrap.dedent("""\
                 return getattr(os, name)
         cli.os = RootOs("os")
         cli.os.geteuid = lambda: 0
+        cli.qemu.check_guest_account = lambda: None
     os.chdir(sys.argv[2])
     sys.exit(cli.main(["-c", "dlink", sys.argv[3]]))
 """)

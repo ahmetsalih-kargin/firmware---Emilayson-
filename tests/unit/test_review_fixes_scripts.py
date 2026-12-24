@@ -171,15 +171,19 @@ def _infer_tree(tmp_path, monkeypatch, runner):
     (t / "image/firmadyne").mkdir(parents=True)
     (t / "image/etc").mkdir()
     (t / "image/etc/rcS").write_text("#!/bin/sh\n")
-    (t / "qemu.initial.serial.log").write_bytes(
-        log("__inet_insert_ifa[PID: 1 (ip)]: device:eth0 ifa:0x0100a8c0"))
     calls = []
     monkeypatch.setattr(mn, "SCRATCHDIR", str(tmp_path))
     monkeypatch.setattr(mn, "SCRIPTDIR", "/nonexistent")
     monkeypatch.setattr(mn, "mountImage", lambda d: calls.append("mount") or "/dev/loop9p1")
     monkeypatch.setattr(mn, "umountImage", lambda d, l: calls.append("umount"))
     monkeypatch.setattr(mn.subprocess, "check_output", lambda argv, **kw: b"POSIX shell script\n")
-    monkeypatch.setattr(mn, "run_with_timeout", lambda argv, timeout, **kw: runner(calls, argv, timeout))
+
+    def run(argv, timeout, **kw):
+        if not argv[0].endswith("inferDefault.py"):       # the emulation writes its log
+            (t / "qemu.initial.serial.log").write_bytes(
+                log("__inet_insert_ifa[PID: 1 (ip)]: device:eth0 ifa:0x0100a8c0"))
+        return runner(calls, argv, timeout)
+    monkeypatch.setattr(mn, "run_with_timeout", run)
     return calls
 
 

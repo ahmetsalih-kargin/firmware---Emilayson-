@@ -9,6 +9,9 @@ else
     exit 1
 fi
 
+# started from scripts/ too: everything below uses paths from the project root
+cd "${FIRMAE_DIR}" || exit 1
+
 if check_number $1; then
     echo "Usage: $0 <image ID>"
     echo "This script deletes a whole project"
@@ -49,8 +52,9 @@ if [ -e "${IMAGE}" ]; then
     done
 fi
 
-# Reuse the same per-installation identifiers and deletion order as cleanup.
-sudo bash -c 'source ./firmae.config && remove_taps "$1" && unisolate_guest_network "$1"' _ "$IID" || exit 1
+# Reuse the same per-installation identifiers and deletion order as cleanup;
+# also the names older versions used for this IID (remove_legacy_network).
+sudo bash -c 'source ./firmae.config && remove_taps "$1" && unisolate_guest_network "$1" && remove_legacy_network "$1"' _ "$IID" || exit 1
 
 #Cleanup database:
 echo "Remove the database entries ..."

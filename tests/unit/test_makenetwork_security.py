@@ -357,12 +357,12 @@ def infer(target, monkeypatch, firmae_env):
             calls.append("inferDefault")
             return 0, False
         calls.append("emulate")
+        (t / "qemu.initial.serial.log").write_bytes(
+            log("__inet_insert_ifa[PID: 1 (ip)]: device:eth0 ifa:0x0100a8c0"))
         for g in guest:
             g()
         return 0, True
     monkeypatch.setattr(mn, "run_with_timeout", emulate)
-    (t / "qemu.initial.serial.log").write_bytes(
-        log("__inet_insert_ifa[PID: 1 (ip)]: device:eth0 ifa:0x0100a8c0"))
     (t / "image/etc").mkdir()
     return t, host, calls, guest
 
@@ -379,6 +379,38 @@ def test_infer_network_appends_and_keeps_the_original_bytes(infer):
     assert (t / "image/firmadyne/network_type").read_bytes() == b"None"
     assert netlist == [("192.168.0.1", "eth0", None, None, "eth0")]
     assert calls == ["mount", "umount", "emulate", "mount", "inferDefault", "umount"]
+
+
+@pytest.mark.parametrize("rc,timed_out,writes,result", [
+    (3, False, False, "refused to start the initial emulation (exit 3)"),    # firmae/qemu.py: no account, no limits
+    (2, False, False, "refused to start the initial emulation (exit 2)"),    # invalid FIRMAE_QEMU_* value
+    (1, False, False, "left no serial log"),
+    (0, False, True, None),                                # the guest powered off
+    (1, False, True, None),
+    (-2, True, True, None),                                # stopped by TIMEOUT's SIGINT
+    (3, True, True, None),
+])
+def test_a_refused_initial_emulation_never_parses_an_old_log(infer, monkeypatch, rc, timed_out, writes, result):
+    t, _, calls, _ = infer
+    (t / "image/etc/rcS").write_text("#!/bin/sh\n")
+    serial = t / "qemu.initial.serial.log"
+    serial.write_bytes(log("__inet_insert_ifa[PID: 1 (ip)]: device:eth0 ifa:0x0900a8c0"))    # an earlier run's
+
+    def emulate(argv, timeout, **kw):
+        if argv[0].endswith("inferDefault.py"):
+            return 0, False
+        assert not serial.exists()
+        if writes:
+            serial.write_bytes(log("__inet_insert_ifa[PID: 1 (ip)]: device:eth0 ifa:0x0100a8c0"))
+        return rc, timed_out
+    monkeypatch.setattr(mn, "run_with_timeout", emulate)
+    if result is None:
+        assert mn.inferNetwork(1, "mips", "el", "/etc/rcS")[1] == [("192.168.0.1", "eth0", None, None, "eth0")]
+        return
+    with pytest.raises(SystemExit) as e:
+        mn.inferNetwork(1, "mips", "el", "/etc/rcS")
+    assert result in e.value.code and e.value.code.startswith("Error: ")
+    assert calls.count("mount") == calls.count("umount")
 
 
 def test_infer_network_refuses_a_symlinked_firmadyne_and_unmounts(infer):

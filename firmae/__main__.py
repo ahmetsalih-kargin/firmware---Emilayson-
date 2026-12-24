@@ -8,7 +8,7 @@ import sys
 
 from scripts.procgroup import raise_on_sigterm
 
-from . import config, limits, lockprune, slots
+from . import config, limits, lockprune, qemu, slots
 from .errors import ExitCode, FirmAEError
 from .log import Reporter
 from .pipeline import FIRMWARE_LOCK_DIR, Pipeline
@@ -117,6 +117,13 @@ def main(argv=None):
             limits.check_environment(os.environ)
         except limits.LimitsError as e:
             say.error(e.message)         # a FirmAEError (stage "limits"); .code is USAGE or PRIVILEGE
+            return int(e.code)
+        # nor can QEMU run without its unprivileged account: say so now, not
+        # after the extraction and the image build
+        try:
+            qemu.check_guest_account()
+        except qemu.QemuError as e:
+            say.error("Error: %s" % e)
             return int(e.code)
         for path in firmware_list(firmware):
             code = pipeline.run_firmware(path)

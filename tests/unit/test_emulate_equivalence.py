@@ -203,6 +203,12 @@ def test_old_run_sh_and_new_emulate_sh_do_exactly_the_same(
         assert b["guest"]["debug.sh"] == "#!/firmadyne/sh\n"
         assert len(a["guest"]["debug.sh"].splitlines()) == 3
         a["guest"]["debug.sh"] = b["guest"]["debug.sh"]
+    # Every TAP netdev also has downscript=no now: without it QEMU starts
+    # /etc/qemu-ifdown at exit (and -sandbox spawn=deny kills it for that).
+    for c in b["calls"]:
+        assert c.count("-netdev tap,") == c.count(",script=no,downscript=no")
+    assert not any("downscript" in c for c in a["calls"])
+    b["calls"] = [c.replace(",script=no,downscript=no", ",script=no") for c in b["calls"]]
     if layout == "no_network":
         # A guest without a TAP should not require a host firewall.
         assert b["isolation"] is None
