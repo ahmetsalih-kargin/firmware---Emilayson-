@@ -299,6 +299,11 @@
                           <small data-i18n="run.apparmorHint">AppArmor aktif Docker daemon üzerinde mount için gerekli</small>
                         </span>
                       </label>
+                      <div class="field">
+                        <label for="optDockerDbHost">FIRMAE_DOCKER_DB_HOST</label>
+                        <input type="text" id="optDockerDbHost" class="input" maxlength="253" placeholder="172.17.0.1" />
+                        <div class="field-hint" data-i18n="run.dockerDbHostHint">Konteynerden görünen veritabanı adresi (Docker Desktop: host.docker.internal)</div>
+                      </div>
                     </div>
 
                     <div class="field hidden" id="wslDistroWrap">

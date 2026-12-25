@@ -114,12 +114,25 @@ def get_brand(infile, psql_ip):
         return ""
 
 
+def printable(text):
+    """Untrusted text for a terminal or a log: "?" for every control, format (bidi)
+    and other character that str.isprintable() rejects. Unlike hwprofile.sanitize
+    it keeps letters outside ASCII (translated database errors, file names)."""
+    return "".join(c if c.isprintable() else "?" for c in text)
+
+
 def check_connection(psql_ip):
+    """0, or 1 with the reason in one line on stdout: firmae/pipeline.py puts it
+    into its message. libpq's errors do not contain the password; of any other
+    exception (e.g. a password that is not UTF-8) only the type is shown."""
     try:
         dbh = _connect(psql_ip)
         dbh.close()
         return 0
-    except Exception:
+    except Exception as e:
+        reason = " ".join(str(e).split()) if isinstance(e, psycopg2.Error) else ""
+        # long enough for libpq's IPv6 and IPv4 attempts: the last one counts most
+        print(printable(reason or type(e).__name__)[:1000])
         return 1
 
 

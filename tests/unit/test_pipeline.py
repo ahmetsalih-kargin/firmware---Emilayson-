@@ -7,6 +7,7 @@ in a temporary project tree (IID 987654, so nothing real can be touched).
 import io
 import os
 import shutil
+import signal
 import stat
 import time
 from unittest.mock import Mock
@@ -18,6 +19,7 @@ from firmae.errors import ExitCode
 from firmae.log import Reporter
 from firmae.pipeline import Pipeline
 from scripts import makeNetwork as mn
+from scripts.procgroup import raise_on_sigterm
 
 pytestmark = pytest.mark.linux
 
@@ -44,8 +46,8 @@ if [ "${STUB_EXTRACT_RC:-0}" != 0 ]; then exit $STUB_EXTRACT_RC; fi
     "scripts/util.py": """#!/bin/bash
 case "$1" in
   get_iid) echo -n "${STUB_IID-%(iid)s}";;
-  get_brand) echo "dlink";;
-  check_connection) exit ${STUB_DB_RC:-0};;
+  get_brand) [ "${STUB_DB_RC:-0}" = 0 ] || exit $STUB_DB_RC; echo "dlink";;
+  check_connection) echo -n "${STUB_DB_WHY-}"; exit ${STUB_DB_RC:-0};;
 esac
 """,
     "scripts/getArch.py": '#!/bin/bash\necho -n "${STUB_ARCH-mipsel}"\n',
@@ -178,6 +180,64 @@ OLD_RUN_SH = '#!/bin/bash\ntouch "$PROJECT/old_script_ran"\n'
 MODE_STUB = '#!/bin/bash\necho "$1" >> "$PROJECT/modes"\n[ ! -e "scratch/$2/run.sh" ] || "scratch/$2/run.sh"\n'
 
 
+MODE_SESSION = """#!/bin/bash
+echo "$(ps -o pgid= -p $$) $(readlink /proc/$$/fd/0)" > "$PROJECT/mode"
+/bin/sleep 300 9<&0 & echo $! > "$PROJECT/leftover"
+[ -z "${STUB_MODE_WAITS:-}" ] || { trap 'exit 143' TERM; wait; }
+"""
+
+
+@pytest.mark.parametrize("option", ["analyze", "run"])
+def test_only_analyze_has_a_session_and_holds_the_image_lock(project, option):
+    """run/debug/boot need the terminal's process group (Ctrl-C). analyze runs its
+    tools in the background: nothing of it may survive the pipeline, and the image
+    stays locked while something does (a killed pipeline)."""
+    (project / "scripts/run_mode.sh").write_text(MODE_SESSION)
+    code, _, work = run(project, option=option)
+    assert code == ExitCode.OK
+    pgid, stdin = (project / "mode").read_text().split(None, 1)
+    leftover = int((project / "leftover").read_text())
+    if option == "analyze":
+        assert int(pgid) != os.getpgrp() and stdin.strip() == str(work / ".firmae.lock")
+        for _ in range(50):
+            if proc_gone(leftover):
+                break
+            time.sleep(0.1)
+        assert proc_gone(leftover)
+    else:
+        assert int(pgid) == os.getpgrp() and ".firmae.lock" not in stdin
+        os.kill(leftover, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("option", ["analyze", "run"])
+def test_sigterm_to_the_pipeline_alone_stops_the_mode_at_once(project, option):
+    """bash runs its trap only after its foreground command: the mode went on for
+    30 s, and then only its shell was killed."""
+    (project / "scripts/run_mode.sh").write_text(
+        'trap "exit 143" TERM\n/bin/sleep 300 & echo $! > "$PROJECT/leftover"\n'
+        + ("wait\n" if option == "analyze" else "kill $!; /bin/sleep 301\n"))
+    pid = os.fork()
+    if pid == 0:
+        os.setpgid(0, 0)
+        raise_on_sigterm()
+        try:
+            run(project, option=option)
+        except SystemExit as e:
+            os._exit(e.code)
+        finally:
+            os._exit(99)
+    for _ in range(300):
+        if (project / "leftover").exists() and (project / "leftover").read_text():
+            break
+        time.sleep(0.1)
+    time.sleep(0.5)
+    start = time.monotonic()
+    os.kill(pid, signal.SIGTERM)
+    status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    assert status == 143 and time.monotonic() - start < 15
+    assert proc_gone(int((project / "leftover").read_text()))
+
+
 def test_a_current_image_is_reused(project):
     (project / "scripts/run_mode.sh").write_text('echo "$1" >> "$PROJECT/modes"\n')
     built(project / "scratch" / IID)
@@ -296,16 +356,32 @@ def test_network_failure(project, monkeypatch):
     assert not (work / "run_debug.sh").exists()
 
 
-def test_docker_mode_database_check(project, monkeypatch):
+@pytest.mark.parametrize("brand", ["dlink", "auto"])     # auto: before the brand lookup
+@pytest.mark.parametrize("host, port, tried", [
+    (None, None, "172.17.0.1 port 5432"), ("", "", "172.17.0.1 port 5432"),
+    ("host.docker.internal", "5433", "host.docker.internal port 5433")])
+def test_docker_mode_database_check(project, monkeypatch, brand, host, port, tried):
     monkeypatch.setenv("FIRMAE_DOCKER", "true")
     monkeypatch.setenv("STUB_DB_RC", "1")
+    monkeypatch.setenv("STUB_DB_WHY", "FATAL: password authentication failed" if port else "")
+    monkeypatch.setenv("FIRMAE_DB_PASSWORD", "s3cret")
+    for name, value in (("FIRMAE_DOCKER_DB_HOST", host), ("FIRMAE_DB_PORT", port)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
     # firmae.config switches to the fixed /work/FirmAE paths in Docker mode; only
     # the early check matters here
     cfg = config.load(str(project))
     out = io.StringIO()
-    code = Pipeline(cfg, "check", "dlink", Reporter(out=out, color=False)).run_firmware(fw(project, "a.zip"))
+    code = Pipeline(cfg, "check", brand, Reporter(out=out, color=False)).run_firmware(fw(project, "a.zip"))
     assert code == ExitCode.DATABASE
-    assert "docker container failed to connect to the hosts' postgresql!" in out.getvalue()
+    line = out.getvalue().splitlines()[1]        # docker-helper.py reads the second line
+    why = "FATAL: password authentication failed" if port else "no reason given"
+    assert "docker container failed to connect to the hosts' postgresql! Tried %s: %s (" % (tried, why) in line
+    assert all(s in line for s in ("FIRMAE_DOCKER_DB_HOST", "host.docker.internal", "FIRMAE_DB_PORT",
+                                   "FIRMAE_DB_PASSWORD"))
+    assert "s3cret" not in out.getvalue()
 
 
 def test_check_mode_skips_firmware_that_already_succeeded(project):

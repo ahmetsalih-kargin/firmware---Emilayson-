@@ -11,6 +11,9 @@ every command the stubs saw, in order, with its arguments (sudo/tunctl/ip,
 mount/umount, del_partition, iptables, the complete QEMU argv and
 environment, QEMU's parent PID), stdout/stderr, the exit status, the files
 written into the image and the firewall state afterwards.
+
+One difference is intended: the firewall rules are applied before the TAP
+devices exist, so the firewall calls and the others are compared separately.
 """
 
 import importlib.util
@@ -215,7 +218,23 @@ def test_old_run_sh_and_new_emulate_sh_do_exactly_the_same(
         assert not any(c.startswith(("iptables ", "ip6tables ")) for c in b["calls"])
         a["isolation"] = None
         a["calls"] = [c for c in a["calls"] if not c.startswith(("iptables ", "ip6tables "))]
+
+    def split(r):
+        fw = [c for c in r["calls"] if c.startswith(("iptables ", "ip6tables "))]
+        r["others"] = [c for c in r["calls"] if c not in fw]
+        # the old script knows no keep-analysis: it also looks for that rule
+        r["firewall_calls"] = [c for c in fw if " -L OUTPUT " not in c]
+        return r.pop("calls")
+    split(a)
+    calls = split(b)
+    taps = [i for i, c in enumerate(calls) if c.startswith("tunctl -t ")]
+    if taps:
+        assert max(i for i, c in enumerate(calls) if " -I " in c) < taps[0]
+    if variant.startswith("fail_tunctl"):           # the old script had no rules yet
+        for r in (a, b):
+            del r["firewall_calls"], r["isolation"]
     assert b == a
+    a["calls"] = a["others"]
     # and the scenario really exercised what it is named after
     if variant == "no_config":
         assert a["rc"] == 1 and "Could not find 'firmae.config'" in a["output"]

@@ -203,6 +203,21 @@ def test_config_read_and_update(fake_workspace):
         config_io.update_config(str(fake_workspace), {"PSQL_IP": "127.0.0.1; id"})
 
 
+@pytest.mark.linux
+def test_config_editor_understands_the_real_docker_branch(tmp_path, repo_root):
+    """The editor reads firmae.config line by line: the FIRMAE_DOCKER_DB_HOST
+    override must neither end the Docker branch early nor be rewritten."""
+    shutil.copy(repo_root / "firmae.config", tmp_path)
+    cfg = config_io.update_config(str(tmp_path), {"PSQL_IP": "127.0.0.2"})
+    assert (cfg["PSQL_IP"], cfg["PSQL_IP_DOCKER"]) == ("127.0.0.2", "172.17.0.1")
+    base = {k: v for k, v in os.environ.items() if not k.startswith("FIRMAE_")}
+    for env, expected in (({}, "127.0.0.2"), ({"FIRMAE_DOCKER": "true"}, "172.17.0.1"),
+                          ({"FIRMAE_DOCKER": "true", "FIRMAE_DOCKER_DB_HOST": "db"}, "db")):
+        out = subprocess.run(["bash", "-c", 'source ./firmae.config && echo "$PSQL_IP"'], cwd=tmp_path,
+                             env=dict(base, **env), capture_output=True, text=True, timeout=30)
+        assert out.stdout.strip() == expected, out.stderr
+
+
 # ------------------------------------------------------------------ Inspector tests
 
 def test_inspector_scratch_and_hwreport(fake_workspace):
@@ -266,6 +281,18 @@ def test_runner_command_validation(fake_workspace):
             "firmware": "dlink/DIR-868L.zip", "docker_privileged": True,
         })
 
+    # the database address for the container: Docker runs only, checked here too
+    db = {"mode": "check", "brand": "dlink", "firmware": "dlink/DIR-868L.zip", "use_wsl": False}
+    for value, expected in ((None, None), ("", None), (" host.docker.internal ", "host.docker.internal")):
+        _, env, _ = jm.build_emulation_command(dict(db, runner="docker", docker_db_host=value))
+        assert env.get("FIRMAE_DOCKER_DB_HOST") == expected
+    if os.name != "nt":
+        _, env, _ = jm.build_emulation_command(dict(db, runner="local", docker_db_host="db"))
+        assert "FIRMAE_DOCKER_DB_HOST" not in env
+    for value in ("/var/run/postgresql", "-h", "a,b", "a b", "a=b", "10.0.0.1:5433", ["a"], True):
+        with pytest.raises(ValueError, match="^Invalid FIRMAE_DOCKER_DB_HOST$"):
+            jm.build_emulation_command(dict(db, runner="docker", docker_db_host=value))
+
     # Boot mode is disallowed in Docker
     with pytest.raises(ValueError):
         jm.build_emulation_command({
@@ -319,6 +346,108 @@ def test_stop_gives_a_docker_run_the_time_to_remove_its_container(fake_workspace
     # longer than docker-helper.py's stop_core: the polls, then `docker stop` (10 s)
     m = re.search(r"^    STOP_GRACE_SECONDS = ([0-9]+)$", (repo_root / "docker-helper.py").read_text(), re.M)
     assert runner.DOCKER_STOP_GRACE >= 2 * int(m.group(1)) + 10
+
+
+def test_wsl_command_line_carries_the_database_settings(fake_workspace, monkeypatch):
+    """On Windows the helper runs through wsl.exe, which passes no environment on."""
+    jm = JobManager(str(fake_workspace))
+    payload = {"runner": "docker", "mode": "check", "brand": "dlink", "firmware": "dlink/DIR-868L.zip",
+               "docker_db_host": "host.docker.internal", "db_port": "5433"}
+    with monkeypatch.context() as m:
+        m.setattr(runner.os, "name", "nt")
+        m.setattr(runner.shutil, "which", lambda name: name)
+        cmd, _, _ = jm.build_emulation_command(payload)
+    assert cmd[0] == "wsl" and cmd[cmd.index("python3") + 1:cmd.index("python3") + 3] == ["docker-helper.py", "-ec"]
+    assert sorted(cmd[cmd.index("env") + 1:cmd.index("python3")]) == [
+        "FIRMAE_DB_PORT=5433", "FIRMAE_DOCKER_DB_HOST=host.docker.internal"]
+
+
+# Legal Windows file names. After `wsl ... --` a shell would run or expand them.
+ODD_NAMES = ["DIR-868L(1).bin", "R7000(v1.0).chk", "a$(touch MARK)b.bin", "a`touch MARK`b.bin",
+             "a;touch MARK;b&c.bin", "it's $HOME %PATH%.bin", "{a,b}[c]~#!^.bin", "a  b.bin",
+             "Masa\u00fcst\u00fc \u65e5\u672c.bin"]
+
+
+@pytest.fixture
+def on_windows(monkeypatch):
+    """The panel builds its command lines as on Windows with WSL."""
+    monkeypatch.setattr(runner.shutil, "which", lambda name: name)
+
+    def call(func, *args):
+        with monkeypatch.context() as m:
+            m.setattr(runner.os, "name", "nt")
+            return func(*args)
+    return call
+
+
+@pytest.mark.parametrize("distro", ["", "Ubuntu"])
+@pytest.mark.parametrize("runner_name, mode", [("local", m) for m in security.VALID_MODES] +
+                         [("docker", m) for m in security.DOCKER_MODES])
+def test_wsl_starts_the_program_without_a_shell(fake_workspace, on_windows, runner_name, mode, distro):
+    jm = JobManager(str(fake_workspace))
+    for name in ODD_NAMES:
+        path = fake_workspace / "firmwares" / name
+        path.write_bytes(b"x")
+        cmd, _, _ = on_windows(jm.build_emulation_command, {
+            "runner": runner_name, "mode": mode, "brand": "dlink", "firmware": name,
+            "wsl_distro": distro, "hwprofile": False})
+        firmware = windows_to_wsl_path(os.path.realpath(path))
+        if runner_name == "local":
+            program = ["./run.sh", runner.MODE_FLAGS[mode], "dlink", firmware]
+        else:
+            brand = ["dlink"] if mode in ("check", "analyze") else []
+            program = ["python3", "docker-helper.py", runner.DOCKER_MODE_FLAGS[mode]] + brand + [firmware]
+        assert cmd == (["wsl"] + (["-d", distro] if distro else []) +
+                       (["-u", "root"] if runner_name == "local" else []) +
+                       ["--cd", windows_to_wsl_path(jm.root), "--exec", "env", "FIRMAE_HWPROFILE=0"] + program)
+
+
+def test_wsl_image_build_starts_without_a_shell(fake_workspace, on_windows, monkeypatch):
+    jm = JobManager(str(fake_workspace))
+    monkeypatch.setattr(jm, "_spawn_job", lambda **job: job["cmd"])
+    assert on_windows(jm.start_docker_build) == [
+        "wsl", "--cd", windows_to_wsl_path(jm.root), "--exec", "bash", "./docker-init.sh"]
+
+
+@pytest.mark.parametrize("runner_name", security.VALID_RUNNERS)
+def test_name_that_wsl_would_change_is_refused(fake_workspace, on_windows, runner_name):
+    """NTFS allows half a surrogate pair; wsl.exe replaces it with U+FFFD."""
+    name = "bad\udcffname.bin"
+    (fake_workspace / "firmwares" / name).write_bytes(b"x")
+    with pytest.raises(ValueError, match="cannot be passed to WSL; rename it") as exc:
+        on_windows(JobManager(str(fake_workspace)).build_emulation_command, {
+            "runner": runner_name, "mode": "check", "firmware": name})
+    str(exc.value).encode("utf-8")          # the panel can send the message
+
+
+@pytest.mark.skipif(os.name != "nt", reason="needs wsl.exe")
+def test_odd_names_arrive_unchanged_through_wsl(fake_workspace):
+    """The real wsl.exe with a stub docker-helper.py that only prints its arguments."""
+    def run(cmd):
+        return subprocess.run(cmd, cwd=fake_workspace, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=60)
+    if not shutil.which("wsl") or run(["wsl", "--exec", "python3", "-c", "pass"]).returncode:
+        pytest.skip("no WSL distribution with python3")
+    (fake_workspace / "docker-helper.py").write_text(
+        "import json, os, sys\nprint(json.dumps([os.path.isfile(sys.argv[-1])] + sys.argv[1:]))\n")
+    jm = JobManager(str(fake_workspace))
+    for name in ODD_NAMES:
+        (fake_workspace / "firmwares" / name).write_bytes(b"x")
+        cmd, _, _ = jm.build_emulation_command({
+            "runner": "docker", "mode": "check", "brand": "dlink", "firmware": name})
+        assert json.loads(run(cmd).stdout) == [True, "-ec", "dlink", cmd[-1]]
+    assert not (fake_workspace / "MARK").exists()
+
+
+def test_docker_db_host_field_is_wired(repo_root):
+    static = repo_root / "gui" / "static"
+    js = (static / "app.js").read_text(encoding="utf-8")
+    html = (static / "index.html").read_text(encoding="utf-8")
+    hints = re.findall(r'"run\.dockerDbHostHint": "(.*)"', js)
+    assert len(hints) == 2 and 'data-i18n="run.dockerDbHostHint">%s<' % hints[0] in html
+    assert 'docker_db_host: document.getElementById("optDockerDbHost").value' in js
+    group = html.split('id="dockerOptsGroup"', 1)[1].split('id="wslDistroWrap"', 1)[0]
+    assert 'id="optDockerDbHost"' in group       # shown for Docker runs only
 
 
 def test_exit_code_3_names_the_service_account(repo_root):

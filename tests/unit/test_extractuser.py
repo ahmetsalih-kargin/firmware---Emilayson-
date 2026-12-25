@@ -307,7 +307,7 @@ def test_done_list_mirrors_images(tmp_path):
 def test_child_env_is_a_whitelist(tmp_path):
     ws = SimpleNamespace(home="/w/home", tmp="/w/tmp")
     base = {"PATH": "/usr/bin", "LANG": "C.UTF-8", "FIRMAE_DB_PASSWORD": "pw", "FIRMAE_DB_PORT": "5433",
-            "PGCONNECT_TIMEOUT": "30", "SECRET": "x", "LD_PRELOAD": "/evil.so", "PYTHONPATH": "/evil",
+            "FIRMAE_DOCKER_DB_HOST": "db", "PGCONNECT_TIMEOUT": "30", "SECRET": "x", "LD_PRELOAD": "/evil.so", "PYTHONPATH": "/evil",
             "HOME": "/root", "TMPDIR": "/tmp", "SUDO_USER": "ahmet", "PGPORT": "5433",
             "PGPASSFILE": "/root/.pgpass"}
     env = eu.child_env(base, ws, eu.Ident("firmae-extract", 999, 999))

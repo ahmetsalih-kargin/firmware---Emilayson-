@@ -131,8 +131,8 @@ def test_isolation_is_in_place_while_qemu_runs_and_gone_afterwards(world, how):
     first_fw = next(i for i, c in enumerate(log) if c.startswith("iptables -w 5 -I INPUT"))
     qemu = next(i for i, c in enumerate(log) if c.startswith("qemu start"))
     removed = max(i for i, c in enumerate(log) if c.startswith("iptables -w 5 -D FORWARD"))
-    assert first_fw < qemu < removed
-    assert log.index(f"tunctl -t {world.prefix}0 -u %s" % USER) < first_fw
+    last_fw = max(i for i, c in enumerate(log) if " -I " in c)
+    assert first_fw < last_fw < log.index(f"tunctl -t {world.prefix}0 -u %s" % USER) < qemu < removed
     assert world.rules.read_text() == ""
 
 
@@ -286,7 +286,18 @@ def test_failed_ipv6_setup_never_runs_qemu(world):
     assert check.KNOWN_CAUSES[0][0].search(output.encode())      # recognised by firmae/check.py
     assert not any(c.startswith("qemu start") for c in world.calls())
     assert world.rules.read_text() == ""
-    assert f"tunctl -d {world.prefix}0" in world.calls()
+    assert not any(c.startswith("tunctl") for c in world.calls())     # no device without the rules
+
+
+def test_ipv6_is_off_before_a_device_comes_up(world):
+    with open(world.root / "firmae.config", "a") as f:
+        f.write('disable_ipv6 () { echo "disable_ipv6 $1" >> "$LOG"; }\n')
+    world.start(QEMU_EXIT_AFTER="0.1").communicate(timeout=60)
+    log = world.calls()
+    up = [c.split()[3] for c in log if c.startswith("ip link set ") and c.endswith(" up")]
+    assert f"{world.prefix}0" in up
+    for dev in up:
+        assert log.index("disable_ipv6 " + dev) < log.index("ip link set %s up" % dev)
 
 
 # ---------------------------------------------------------------- started as root

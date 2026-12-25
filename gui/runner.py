@@ -2,10 +2,12 @@
 
 Runs FirmAE either:
   - locally on Linux / WSL2 (`./run.sh` or `sudo -n ./run.sh`),
-  - via WSL2 from Windows (`wsl.exe -u root -- ...`),
+  - via WSL2 from Windows (`wsl.exe -u root --exec ...`),
   - or via Docker (`python3 docker-helper.py ...`).
 
 All invocations use argument lists (shell=False) and clean process-group teardown.
+wsl.exe gets `--exec`, never `--`: it hands what follows `--` to the distribution's
+shell, which would run a `$(...)` in a firmware name and fail on `(1)`.
 """
 
 import collections
@@ -22,6 +24,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+from firmae.dbhost import is_db_host
 from .security import (
     DOCKER_MODES,
     MAX_STAGE_TIMEOUT,
@@ -108,6 +111,12 @@ def is_wsl():
 def windows_to_wsl_path(path):
     """Convert `C:\\foo\\bar` -> `/mnt/c/foo/bar` for wsl.exe invocations."""
     abs_p = os.path.abspath(path)
+    try:
+        abs_p.encode("utf-8")
+    except UnicodeEncodeError:
+        # NTFS allows half a surrogate pair; wsl.exe would pass U+FFFD, i.e. another name
+        raise ValueError("The file or folder name contains invalid Unicode and cannot be passed to WSL; "
+                         "rename it") from None
     drive, rest = os.path.splitdrive(abs_p)
     if drive and len(drive) >= 2 and drive[1] == ":":
         letter = drive[0].lower()
@@ -410,6 +419,12 @@ class JobManager:
                 raise ValueError("Privileged Docker mode is disabled")
             if payload.get("docker_apparmor_unconfined"):
                 env_overrides["FIRMAE_DOCKER_APPARMOR"] = "unconfined"
+            db_host = payload.get("docker_db_host")
+            if db_host not in (None, ""):
+                s_host = db_host.strip() if isinstance(db_host, str) else ""
+                if not is_db_host(s_host):
+                    raise ValueError("Invalid FIRMAE_DOCKER_DB_HOST")
+                env_overrides["FIRMAE_DOCKER_DB_HOST"] = s_host
 
         db_port = payload.get("db_port")
         if db_port not in (None, ""):
@@ -435,7 +450,7 @@ class JobManager:
                 prefix = ["wsl"]
                 if distro and is_valid_brand(distro):
                     prefix += ["-d", distro]
-                prefix += ["--cd", wsl_root, "--", "env"]
+                prefix += ["--cd", wsl_root, "--exec", "env"]
                 for k, v in env_overrides.items():
                     prefix.append(f"{k}={v}")
                 if flag in ("-ec", "-ea"):
@@ -461,7 +476,7 @@ class JobManager:
                 cmd = ["wsl"]
                 if distro and is_valid_brand(distro):
                     cmd += ["-d", distro]
-                cmd += ["-u", "root", "--cd", wsl_root, "--", "env"]
+                cmd += ["-u", "root", "--cd", wsl_root, "--exec", "env"]
                 for k, v in env_overrides.items():
                     cmd.append(f"{k}={v}")
                 cmd += ["./run.sh", flag, brand, wsl_fw]
@@ -502,7 +517,7 @@ class JobManager:
         payload = payload or {}
         if os.name == "nt" and shutil.which("wsl") and bool(payload.get("use_wsl", True)):
             wsl_root = windows_to_wsl_path(self.root)
-            cmd = ["wsl", "--cd", wsl_root, "--", "bash", "./docker-init.sh"]
+            cmd = ["wsl", "--cd", wsl_root, "--exec", "bash", "./docker-init.sh"]
         else:
             cmd = ["bash", "./docker-init.sh"]
         return self._spawn_job(

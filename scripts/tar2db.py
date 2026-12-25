@@ -10,6 +10,10 @@ import psycopg2
 
 psql_ip = ""
 
+# filename is part of a UNIQUE index (database/schema): PostgreSQL refuses index
+# rows of more than 2704 bytes
+MAX_NAME_BYTES = 2600
+
 
 def _md5_stream(fobj):
     """MD5 of a file object, read in 64 KiB blocks (members can be huge)."""
@@ -17,6 +21,18 @@ def _md5_stream(fobj):
     for block in iter(lambda: fobj.read(65536), b""):
         hasher.update(block)
     return hasher.hexdigest()
+
+
+def dbText(name):
+    """A member name as a text column can hold it. File names are bytes: what is
+    not UTF-8 (tarfile's surrogates) and NUL become \\xNN, a name too long for
+    the index is cut and ends in its hash. Everything else is unchanged."""
+    raw = name.encode("utf-8", "surrogateescape")
+    text = raw.decode("utf-8", "backslashreplace").replace("\0", "\\x00")
+    if len(text.encode("utf-8")) > MAX_NAME_BYTES:
+        tail = "...sha256:" + hashlib.sha256(raw).hexdigest()
+        text = text.encode("utf-8")[:MAX_NAME_BYTES - len(tail)].decode("utf-8", "ignore") + tail
+    return text
 
 
 def getFileHashes(infile):
@@ -99,7 +115,7 @@ def insertObjectToImage(iid, files2oids, links, cur):
             {
                 "iid": iid,
                 "oid": x[1],
-                "filename": x[0][0],
+                "filename": dbText(x[0][0]),
                 "regular_file": True,
                 "uid": x[0][1],
                 "gid": x[0][2],
@@ -114,7 +130,7 @@ def insertObjectToImage(iid, files2oids, links, cur):
             {
                 "iid": iid,
                 "oid": 1,
-                "filename": x[0],
+                "filename": dbText(x[0]),
                 "regular_file": False,
                 "uid": None,
                 "gid": None,

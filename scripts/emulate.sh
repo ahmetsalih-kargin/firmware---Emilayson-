@@ -318,11 +318,13 @@ start_net () {
         HOSTNETDEV[j]=${TAPDEV[j]}
         echo "Creating TAP device ${TAPDEV[j]}..."
         sudo tunctl -t "${TAPDEV[j]}" -u "${USER}"
+        disable_ipv6 "${TAPDEV[j]}"
 
         if [ -n "${NET_VLAN[j]}" ]; then
             echo "Initializing VLAN..."
             HOSTNETDEV[j]=${TAPDEV[j]}.${NET_VLAN[j]}
             sudo ip link add link "${TAPDEV[j]}" name "${HOSTNETDEV[j]}" type vlan id "${NET_VLAN[j]}"
+            disable_ipv6 "${HOSTNETDEV[j]}"
             if [ "${GEN_FIRMAE_NET}" = true ]; then
                 sudo ip link set "${TAPDEV[j]}" up
             else
@@ -343,6 +345,7 @@ start_net () {
 
 QEMU_PID=""
 IMAGE_ATTACHED=false
+ISOLATED=false
 NET_STARTED=false
 stop_net () {
     local j
@@ -359,7 +362,8 @@ stop_net () {
 }
 cleanup () {
     local rc=$?
-    trap - EXIT INT TERM HUP
+    trap '' INT TERM HUP PIPE      # a second signal must not cut this short
+    trap - EXIT
     set +eu
     if [ -n "${QEMU_PID}" ]; then
         kill ${QEMU_PID} 2>/dev/null
@@ -373,7 +377,10 @@ cleanup () {
     fi
     if ${NET_STARTED}; then
         stop_net
-        if (( ${#TAPDEV[@]} )); then unisolate_guest_network "$IID"; fi
+    fi
+    if ${ISOLATED}; then
+        # the analysis tools can still be running: run_mode.sh removes their rule
+        unisolate_guest_network "$IID" keep-analysis
     fi
     echo "Done!"
     exit ${rc}
@@ -417,14 +424,16 @@ umount "${WORK_DIR}/image" > /dev/null
 del_partition "${DEVICE:0:$((${#DEVICE}-2))}"
 IMAGE_ATTACHED=false
 
-NET_STARTED=true
-start_net
-
-# the guest must not open connections to the host or be routed anywhere
+# the guest must not open connections to the host or be routed anywhere: before
+# its TAP devices exist (the rules match their names)
 # (rules removed again by cleanup(); see isolate_guest_network in firmae.config)
-if (( ${#TAPDEV[@]} )); then
+if (( ${#NET_HOSTIP[@]} )); then
+    ISOLATED=true
     isolate_guest_network "$IID" || exit 1
 fi
+
+NET_STARTED=true
+start_net
 
 # user network: these loopback ports were free when makeNetwork.py chose them
 # (scratch/<IID>/hostfwd); stop with a clear error if one has been taken since,

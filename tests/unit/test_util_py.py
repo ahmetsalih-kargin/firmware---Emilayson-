@@ -88,3 +88,31 @@ def test_check_connection(monkeypatch):
     monkeypatch.setattr(util.psycopg2, "connect", boom)
     assert util.check_connection("h") == 1
     assert util.main(["util.py", "check_connection", "_", "h"]) == 1
+
+
+@pytest.mark.parametrize("error, shown", [
+    (psycopg2.OperationalError('FATAL:  password authentication failed\n\tfor user "u"\n'),
+     'FATAL: password authentication failed for user "u"'),
+    (psycopg2.OperationalError("x" * 5000), "x" * 1000), (psycopg2.OperationalError(""), "OperationalError"),
+    (psycopg2.OperationalError("a\x1b]0;PWNED\x07\x1b[2J\x08\x9b31m\u202e ge\u00e7ersiz"),
+     "a?]0;PWNED??[2J??31m? ge\u00e7ersiz"),
+    (ValueError("may quote its input"), "ValueError")])
+def test_check_connection_prints_the_reason_in_one_line(monkeypatch, capsys, error, shown):
+    def boom(**kw):
+        raise error
+    monkeypatch.setattr(util.psycopg2, "connect", boom)
+    assert util.main(["util.py", "check_connection", "_", "h"]) == 1
+    assert capsys.readouterr() == (shown + "\n", "")
+    patch(monkeypatch, DB())
+    assert util.main(["util.py", "check_connection", "_", "h"]) == 0 and capsys.readouterr() == ("", "")
+
+
+@pytest.mark.linux
+@pytest.mark.parametrize("password", ["s3cret", "s3 cret'\\ host=s3cret", "'s3cret", "s3cret\udcff", "s3cret" * 500])
+def test_reason_of_the_real_libpq_does_not_contain_the_password(monkeypatch, capsys, password):
+    monkeypatch.setenv("FIRMAE_DB_PASSWORD", password)
+    monkeypatch.setenv("FIRMAE_DB_PORT", "1")             # nothing listens there
+    assert util.check_connection("127.0.0.1") == 1
+    out = capsys.readouterr().out
+    assert "s3" not in out and "cret" not in out and out.count("\n") == 1
+    assert out == "UnicodeEncodeError\n" if "\udcff" in password else "port 1 failed" in out

@@ -114,8 +114,7 @@ class World:
             with tarfile.open(argv[2]) as t:
                 t.extractall(argv[4], **({"filter": "fully_trusted"} if hasattr(tarfile, "data_filter") else {}))
         elif name == "chroot inferFile.sh":
-            assert argv == ["chroot", str(self.mnt) + "/", "/bash-static", "/inferFile.sh"]
-            assert env["FIRMAE_BOOT"] == "true" and env["FIRMAE_ETC"] == self.cfg.FIRMAE_ETC
+            self._check_chroot(argv, env, image.INFER_CAPS, ["/bash-static", "/inferFile.sh"])
             for f in ("busybox", "bash-static", "inferFile.sh"):
                 assert (self.mnt / f).is_file() and not (self.mnt / f).is_symlink()
             (self.mnt / "firmadyne/init").write_bytes(b"/sbin/init\n/firmadyne/preInit.sh\n")
@@ -123,7 +122,7 @@ class World:
                 (self.mnt / "firmadyne/service").write_bytes(self.service)
             self.infer(self.mnt)
         elif name == "chroot fixImage.sh":
-            assert argv == ["chroot", str(self.mnt) + "/", "/busybox", "ash", "/fixImage.sh"]
+            self._check_chroot(argv, env, image.FIX_CAPS, ["/busybox", "ash", "/fixImage.sh"])
             assert not (self.mnt / "bash-static").exists() and not (self.mnt / "inferFile.sh").exists()
             assert (self.mnt / "fixImage.sh").is_file()
             os.symlink("/firmadyne/busybox", str(self.mnt / "firmadyne/sh"))
@@ -134,13 +133,21 @@ class World:
             self.loops.discard(argv[5])
         return 0, (out if capture else None)
 
+    def _check_chroot(self, argv, env, caps, command):
+        i = argv.index("--")
+        assert os.path.basename(argv[0]) == "unshare"
+        assert set(argv[1:i]) == {"--pid", "--net", "--ipc", "--fork", "--kill-child"}
+        assert argv[i + 1:] == [sys.executable, "-I", os.path.join(self.root, "firmae/image.py"), image.CHROOT_STEP,
+                                str(self.mnt) + "/", ",".join(str(c) for c in caps)] + command
+        assert env == dict(image.CHROOT_ENV, FIRMAE_BOOT="true", FIRMAE_ETC=self.cfg.FIRMAE_ETC)
+
     @staticmethod
     def _name(argv):
         if argv[0] == "bash":
             if "get_binary" in argv[2]:
                 return "binaries"
             return argv[4] if argv[4] != "del_partition" else "del_partition " + argv[5]
-        if argv[0] == "chroot":
+        if image.CHROOT_STEP in argv:
             return "chroot " + argv[-1].lstrip("/")
         if argv[0] == "umount" and argv[1] == "-l":
             return "umount -l"
@@ -412,6 +419,7 @@ def test_cleanup_fits_in_the_pipeline_grace():
     from firmae import pipeline
     stop_interrupted = 2 * image.STOP_GRACE + image.GUARD_REAP          # _stop + reaping the guard
     assert image.run_overhead(image.STOP_GRACE) == stop_interrupted
+    assert image.CHROOT_STOP_GRACE <= image.STOP_GRACE
     worst = stop_interrupted + image.CLEANUP_BUDGET
     assert worst == 47
     assert worst < pipeline.STAGE_GRACE
@@ -1153,3 +1161,115 @@ def test_main_maps_errors_to_exit_codes(world, monkeypatch, capsys):
     world.hooks["tar"] = interrupt
     assert image.main(["1", "mipsel"], root=world.root) == 130
     assert not world.mounted and not world.loops
+
+
+# ---------------------------------------------------------------- the confinement of the chroot steps
+
+CHROOT_DRIVER = r'''
+import sys, types
+sys.path.insert(0, sys.argv[1])
+from firmae import image
+cfg = types.SimpleNamespace(FIRMAE_BOOT="true", FIRMAE_ETC="false")
+try:
+    image.run_chrooted(cfg, sys.argv[2], getattr(image, sys.argv[3]), sys.argv[4:])
+except image.ImageError as e:
+    print(e)
+    sys.exit(e.code)
+'''
+
+
+@pytest.fixture
+def chrooted(repo_root, tmp_path):
+    """run_chrooted for real; without root, as root of a user namespace."""
+    drv = tmp_path / "chroot_drv.py"
+    drv.write_text(CHROOT_DRIVER)
+    prefix = [] if os.geteuid() == 0 else ["unshare", "--user", "--map-root-user"]
+    if subprocess.run(prefix + ["unshare", "--pid", "--net", "--ipc", "--fork", "chroot", "/", "/bin/true"],
+                      capture_output=True).returncode:
+        pytest.skip("needs root or unrestricted user namespaces")
+
+    def go(root, caps, *argv, **env):
+        r = subprocess.run(prefix + [sys.executable, "-I", str(drv), str(repo_root), str(root), caps] + list(argv),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, env=dict(os.environ, **env))
+        return r.returncode, r.stdout
+    return go
+
+
+@pytest.mark.parametrize("caps", ["INFER_CAPS", "FIX_CAPS"])
+def test_chroot_step_has_only_its_capabilities_and_environment(chrooted, caps):
+    """Seen from inside, with "/" as the image (it has a /proc to look at)."""
+    rc, out = chrooted("/", caps, "/bin/cat", "/proc/self/status", "/proc/self/environ",
+                       BASH_ENV="/x", SHELLOPTS="xtrace", LANG="tr_TR.UTF-8", LD_LIBRARY_PATH="/x", IFS="x")
+    assert rc == 0, out
+    status = dict(l.split(":\t", 1) for l in out.decode().split("\n") if ":\t" in l)
+    mask = "%016x" % sum(1 << c for c in getattr(image, caps))
+    assert [status[k] for k in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb")] == ["0" * 16, mask, mask, mask, "0" * 16]
+    assert status["NoNewPrivs"] == "1"
+    assert int(status["SigIgn"], 16) & (1 << signal.SIGPIPE - 1) == 0
+    env = dict(e.split("=", 1) for e in out.decode().rsplit("\n", 1)[1].split("\0")[:-1])
+    assert env == dict(image.CHROOT_ENV, FIRMAE_BOOT="true", FIRMAE_ETC="false")
+
+
+def test_capabilities_that_lead_to_the_host_are_never_kept():
+    sys_module, sys_rawio, sys_chroot, sys_ptrace, sys_admin, dac_read_search = 16, 17, 18, 19, 21, 2
+    for caps in (image.INFER_CAPS, image.FIX_CAPS):
+        assert not {sys_module, sys_rawio, sys_chroot, sys_ptrace, sys_admin, dac_read_search} & set(caps)
+    assert image.CHROOT_ENV["HOME"] and image.CHROOT_ENV["SHELL"]     # unset, bash loads NSS modules of the image
+
+
+def test_chroot_step_has_its_own_namespaces(chrooted):
+    rc, out = chrooted("/", "INFER_CAPS", "/bin/sh", "-c", 'echo "pid $$"; readlink /proc/self/ns/net /proc/self/ns/ipc; '
+                       "test -r /proc/1/root/etc && echo host root; mount -t proc proc /mnt 2>/dev/null && echo mounted; exit 0")
+    lines = out.decode().split()
+    assert rc == 0 and lines[:2] == ["pid", "1"]
+    assert lines[2:] and not {os.readlink("/proc/self/ns/" + n) for n in ("net", "ipc")} & set(lines[2:])
+    assert "root" not in lines and "mounted" not in lines
+
+
+def test_chroot_step_reports_the_exit_code(chrooted):
+    rc, out = chrooted("/", "INFER_CAPS", "/bin/sh", "-c", "exit 7")
+    assert (rc, b"failed with exit 7" in out) == (7, True)
+    rc, out = chrooted("/", "INFER_CAPS", "/no/such/program")
+    assert rc == 1 and b"cannot enter the chroot" in out
+    rc, out = chrooted("/no/such/dir", "INFER_CAPS", "/bin/true")
+    assert rc == 1 and b"cannot enter the chroot" in out
+
+
+def test_chroot_steps_are_stopped_with_the_short_grace(world):
+    """The panel's Stop kills the pipeline 10 s after its SIGINT; a step that
+    ignores SIGTERM must not use up half of that before the cleanup starts."""
+    world.build()
+    assert [(n, g) for n, _, g in world.timeouts if n.startswith("chroot ")] == [
+        ("chroot inferFile.sh", image.CHROOT_STOP_GRACE), ("chroot fixImage.sh", image.CHROOT_STOP_GRACE)]
+    assert image.CHROOT_STOP_GRACE == 1
+
+
+def test_stopping_a_chroot_step_leaves_no_process(repo_root, tmp_path, chrooted):
+    """The child is pid 1 of its namespace and ignores SIGTERM: a timeout must
+    still end it, and soon."""
+    pidfile = tmp_path / "pids"
+    drv = tmp_path / "drv.py"
+    drv.write_text("import time\n" + CHROOT_DRIVER.replace("cfg =", "image.T_CHROOT = 2; t = time.monotonic(); cfg =")
+                   .replace("print(e)", 'print(e, "after %.1f s" % (time.monotonic() - t))'))
+    prefix = [] if os.geteuid() == 0 else ["unshare", "--user", "--map-root-user"]
+    r = subprocess.run(prefix + [sys.executable, "-I", str(drv), str(repo_root), "/", "INFER_CAPS", "/bin/sh", "-c",
+                                 'for i in 1 2; do sleep 77.%d & done; readlink /proc/self > "$0"; while :; do sleep 1; done' % os.getpid(),
+                                 str(pidfile)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+    assert r.returncode != 0 and b"timed out after 2s" in r.stdout
+    assert float(r.stdout.split(b" after ")[-1].split()[0]) < 2 + image.STOP_GRACE
+    assert pidfile.exists()
+    deadline = time.time() + 5
+    mark = b"sleep\x0077.%d\0" % os.getpid()
+
+    def alive():
+        found = []
+        for p in os.listdir("/proc"):
+            if p.isdigit():
+                with contextlib.suppress(OSError):
+                    with open("/proc/%s/cmdline" % p, "rb") as f:
+                        if f.read() == mark:
+                            found.append(p)
+        return found
+    while alive():
+        assert time.time() < deadline, alive()
+        time.sleep(0.05)

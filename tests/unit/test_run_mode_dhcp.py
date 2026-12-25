@@ -2,7 +2,8 @@
 "ip" is 127.0.0.1, the HOST, and the guest is reachable only through the
 loopback ports in scratch/<IID>/hostfwd. analyze and debug are refused (their
 tools would target the host's own services as root), run probes only the
-mapped port of this image's QEMU. TAP images behave as before.
+mapped port of this image's QEMU. TAP images behave as before (their analyze
+mode: test_analysis_confinement.py).
 All commands are stubs; nothing is emulated."""
 
 import os
@@ -101,10 +102,15 @@ def world(repo_root, tmp_path):
 
 
 def test_dhcp_analyze_is_refused_without_running_any_tool(world):
+    (world.work / "analysis_log").mkdir()
+    (world.work / "analysis_log/result").write_text("true\n")
     res, calls = world("analyze", dhcp=True)
     assert res.returncode == 60, res.stdout + res.stderr          # ExitCode.ANALYSIS
     assert "Analysis is not supported for DHCP/user-network images" in res.stderr
     assert calls == []                      # no run_analyze.sh, no analyses_all.sh, no curl/ping
+    # docker-helper.py waits for this file; it must not find an older one
+    assert (world.work / "analysis_log/result").read_text() == "false\n"
+    assert (world.work / "analysis_log/steps").read_text() == "emulation 60\n"
 
 
 def test_dhcp_analyze_is_refused_even_without_web(world):
@@ -151,12 +157,8 @@ def test_tap_run_is_unchanged(world):
     assert not any("127.0.0.1" in c for c in probes)
 
 
-def test_tap_analyze_and_debug_still_run_their_tools(world):
+def test_tap_debug_still_runs_its_tool(world):
     (world.work / "ip").write_text("192.0.2.7\n")               # what check_emulation.sh recorded
-    res, calls = world("analyze", dhcp=False, ip="192.0.2.7", curl_ok="http://192.0.2.7", timeout=120)
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert "run_analyze.sh " in calls
-    assert "analyses_all.sh 9 brand 192.0.2.7 127.0.0.1" in calls
     res, calls = world("debug", dhcp=False, ip="192.0.2.7", curl_ok="http://192.0.2.7", timeout=120)
     assert res.returncode == 0, res.stdout + res.stderr
     assert "run_debug.sh " in calls and "debug.py 9" in calls

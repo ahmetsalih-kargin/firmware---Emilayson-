@@ -14,7 +14,11 @@ from firmae import check
 
 pytestmark = pytest.mark.linux
 
-INPUT = "-i {iid}+ -m conntrack --ctstate NEW -m comment --comment firmae:{iid} -j DROP"
+# IPv4: only answers to the host come in, and no ICMP errors (RELATED), which can
+# change the host's routes; IPv6 (router advertisements!): nothing
+INPUT = {"iptables": "-i {iid}+ -m conntrack ! --ctstate ESTABLISHED -m comment --comment firmae:{iid} -j DROP",
+         "ip6tables": "-i {iid}+ -m comment --comment firmae:{iid} -j DROP"}
+OLD_INPUT = "-i {iid}+ -m conntrack --ctstate NEW -m comment --comment firmae:{iid} -j DROP"
 FORWARD = "-i {iid}+ -m comment --comment firmae:{iid} -j DROP"
 
 
@@ -43,7 +47,7 @@ def rules(state):
 
 def expected(root, tool, iid):
     iid = "f" + hashlib.sha256(f"{root.resolve()}/{iid}".encode()).hexdigest()[:8]
-    return [tool + " INPUT " + INPUT.format(iid=iid), tool + " FORWARD " + FORWARD.format(iid=iid)]
+    return [tool + " INPUT " + INPUT[tool].format(iid=iid), tool + " FORWARD " + FORWARD.format(iid=iid)]
 
 
 def test_isolate_applies_two_rules_per_family_and_unisolate_removes_them(world):
@@ -125,12 +129,33 @@ def test_the_tools_own_message_is_reported_bounded_and_printable(world):
     assert len(res.stderr.splitlines()) == 1 and 300 < len(res.stderr) < 450
 
 
+@pytest.mark.parametrize("states", ["--ctstate NEW", "! --ctstate ESTABLISHED,RELATED"])
+def test_rules_of_the_versions_that_dropped_less_are_replaced(world, states):
+    root, run, state, _ = world
+    prefix = expected(root, "iptables", 7)[0].split("firmae:")[1].split()[0]
+    old = OLD_INPUT.replace("--ctstate NEW", states).format(iid=prefix)
+    state.write_text("".join("%s INPUT %s\n" % (tool, old)
+                             for tool in ("iptables", "ip6tables")))
+    assert run("isolate_guest_network 7").returncode == 0
+    assert rules(state) == sorted(expected(root, "iptables", 7) + expected(root, "ip6tables", 7))
+
+
+def test_ipv6_is_switched_off_per_device_where_proc_sys_is_writable(world, tmp_path):
+    root, run, _, _ = world
+    knob = tmp_path / "conf" / "f0123" / "disable_ipv6"
+    knob.parent.mkdir(parents=True)
+    knob.write_text("0\n")
+    res = run('IPV6_CONF="$CONF"; set -e; disable_ipv6 f0123; disable_ipv6 missing; echo done', CONF=str(tmp_path / "conf"))
+    assert res.stdout == "done\n" and res.stderr == ""         # read-only (Docker): the rules must do
+    assert knob.read_text() == "1\n"
+
+
 def test_legacy_rules_of_one_iid_are_removed_and_no_others(world):
     """Versions before tap_prefix tagged the rules firmae:<IID> (tap<IID>_+)."""
     root, run, state, _ = world
     def legacy(iid):
         return ["%s %s" % (tool, r.replace("-i {iid}+", "-i tap%s_+" % iid).format(iid=iid))
-                for tool in ("iptables", "ip6tables") for r in ("INPUT " + INPUT, "FORWARD " + FORWARD)]
+                for tool in ("iptables", "ip6tables") for r in ("INPUT " + OLD_INPUT, "FORWARD " + FORWARD)]
     assert run("isolate_guest_network 7").returncode == 0
     current = rules(state)
     # 7 twice, and once more half a set
@@ -151,12 +176,12 @@ def test_release_emulation_removes_the_rules(world):
     assert rules(state) == []
 
 
-def test_emulate_sh_isolates_after_the_network_and_before_qemu(repo_root):
+def test_emulate_sh_isolates_before_the_network_and_qemu(repo_root):
     """Structure of scripts/emulate.sh (the former run.sh template); the
     runtime order is checked in test_generated_run_sh.py and, against the old
     script, in test_emulate_equivalence.py."""
     out = (repo_root / "scripts" / "emulate.sh").read_text()
-    assert out.index("\nstart_net\n") < out.index('    isolate_guest_network "$IID" || exit 1') \
+    assert out.index('    isolate_guest_network "$IID" || exit 1') < out.index("\nstart_net\n") \
         < out.index('"${QEMU}" "${QEMU_ARGS[@]}" &')
     cleanup = out[out.index("cleanup () {"):out.index("trap cleanup EXIT")]
     assert cleanup.index("        stop_net\n") < cleanup.index('unisolate_guest_network "$IID"')

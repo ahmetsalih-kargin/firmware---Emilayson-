@@ -109,6 +109,7 @@
       "run.hwprofileHint": "Donanım bağımlılık profili oluştur (hw_profile.json)",
       "run.hwmockHint": "libhwmock önyüklemesi (binaries/libhwmock.so.<arch> gerekir)",
       "run.apparmorHint": "AppArmor aktif Docker daemon üzerinde mount için gerekli",
+      "run.dockerDbHostHint": "Konteynerden görünen veritabanı adresi (Docker Desktop: host.docker.internal)",
       "run.wslDistro": "WSL Dağıtımı",
       "run.start": "Emülasyonu Başlat",
       "run.noFirmwares": "firmwares/ klasöründe dosya yok — aşağıdan yükleyin",
@@ -297,6 +298,7 @@
       "run.hwprofileHint": "Generate hardware dependency profile (hw_profile.json)",
       "run.hwmockHint": "Preload libhwmock (requires binaries/libhwmock.so.<arch>)",
       "run.apparmorHint": "Required for mounts on AppArmor-enabled Docker daemons",
+      "run.dockerDbHostHint": "Database address as seen from the container (Docker Desktop: host.docker.internal)",
       "run.wslDistro": "WSL Distribution",
       "run.start": "Start Emulation",
       "run.noFirmwares": "No files in firmwares/ — upload one below",
@@ -1755,6 +1757,7 @@
         timeout_hwprofile: document.getElementById("optToHwprofile").value,
         db_port: document.getElementById("optDbPort").value,
         docker_apparmor_unconfined: document.getElementById("optDockerApparmor").checked,
+        docker_db_host: document.getElementById("optDockerDbHost").value,
         wsl_distro: document.getElementById("optWslDistro").value,
       };
       try {

@@ -134,3 +134,88 @@ def test_missing_iid_is_usage_error(monkeypatch, capsys):
     monkeypatch.setattr("sys.argv", ["tar2db.py", "-f", "nonumber.tar.gz"])
     assert tar2db.main() == 2
     assert "usage" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- names a text column cannot hold
+
+RAW_NAMES = {                       # name in the tarball (bytes) -> filename in the database
+    b"etc/caf\xe9.conf": "/etc/caf\\xe9.conf",                    # Latin-1
+    b"www/\xff\xfe": "/www/\\xff\\xfe",
+    b"www/\xed\xa0\x80": "/www/\\xed\\xa0\\x80",                  # an encoded surrogate
+    "www/ayarlar_\u011f\u00fc\u015f.htm".encode(): "/www/ayarlar_\u011f\u00fc\u015f.htm",
+    "www/\U0001f600".encode(): "/www/\U0001f600",
+    b"www/a\\xe9b $(x) %s'\"\n": "/www/a\\xe9b $(x) %s'\"\n",      # valid UTF-8: as it is
+}
+
+
+class StrictDB(DB):
+    """Refuses what psycopg2 / PostgreSQL refuse in a text value."""
+
+    def cursor(self):
+        cur = Cur(self)
+        plain = cur.executemany
+
+        def executemany(sql, seq):
+            seq = list(seq)
+            for row in seq:
+                name = row["filename"].encode("utf-8")      # psycopg2: UnicodeEncodeError
+                if b"\0" in name:
+                    raise ValueError("A string literal cannot contain NUL (0x00) characters.")
+                if len(name) > 2684:
+                    raise RuntimeError("index row size exceeds btree version 4 maximum 2704")
+            plain(sql, seq)
+        cur.executemany = executemany
+        return cur
+
+
+def _add(t, name, type_=tarfile.REGTYPE, linkname=""):
+    ti = tarfile.TarInfo(name)
+    ti.type, ti.linkname = type_, linkname
+    t.addfile(ti, io.BytesIO(b"") if type_ == tarfile.REGTYPE else None)
+
+
+def _stored(path, monkeypatch):
+    db = StrictDB()
+    monkeypatch.setattr(tar2db.psycopg2, "connect", lambda **kw: db)
+    monkeypatch.setattr("sys.argv", ["tar2db.py", "-f", str(path)])
+    assert tar2db.main() == 0
+    assert db.committed and not db.rolled_back
+    return [(r["filename"], r["regular_file"]) for sql, seq in db.log if isinstance(seq, list) for r in seq]
+
+
+@pytest.mark.parametrize("fmt", [tarfile.PAX_FORMAT, tarfile.GNU_FORMAT])
+def test_names_that_are_not_utf8_are_stored_escaped(tmp_path, monkeypatch, fmt):
+    """One such name (common in old firmware) made the stage, and so the run, fail."""
+    p = tmp_path / "5.tar.gz"
+    with tarfile.open(str(p), "w:gz", format=fmt, encoding="utf-8", errors="surrogateescape") as t:
+        for raw in RAW_NAMES:
+            name = raw.decode("utf-8", "surrogateescape")
+            _add(t, "./" + name)
+            _add(t, "./l/" + name, tarfile.SYMTYPE, name)      # link name and target
+    rows = _stored(p, monkeypatch)
+    assert rows == ([(n, True) for n in RAW_NAMES.values()]
+                    + [("/l" + n, False) for n in RAW_NAMES.values()])
+
+
+def test_nul_and_overlong_names_are_stored(tmp_path, monkeypatch):
+    long_a, long_b = ("d/" * 1400 + "\u011f" * 200 + end for end in "ab")
+    p = tmp_path / "5.tar.gz"
+    with tarfile.open(str(p), "w:gz", format=tarfile.PAX_FORMAT) as t:
+        _add(t, "nul")
+        for name in (long_a, long_b, "x" * 2000):
+            _add(t, name)
+    real = tarfile.TarFile.next
+
+    def with_nul(self):         # a pax path record can hold a NUL
+        m = real(self)
+        if m is not None and m.name == "nul":
+            m.name = "a\0b"
+        return m
+    monkeypatch.setattr(tarfile.TarFile, "next", with_nul)
+    names = [n for n, _ in _stored(p, monkeypatch)]
+    assert names[0] == "/a\\x00b" and names[3] == "/" + "x" * 2000
+    assert names[1] != names[2]
+    for stored, name in zip(names[1:3], (long_a, long_b)):
+        assert len(stored.encode()) <= tar2db.MAX_NAME_BYTES
+        head, digest = stored.split("...sha256:")
+        assert ("/" + name).startswith(head) and digest == hashlib.sha256(("/" + name).encode()).hexdigest()

@@ -25,6 +25,9 @@ WORK_DIR="$(get_scratch "${IID}")"
 LOG_DIR="${WORK_DIR}/analysis_log"
 EXPLOIT_DIR="$LOG_DIR/exploits"
 
+# the image lock of run_mode.sh is not for the tools (Chrome runs hostile pages)
+exec 9<&-
+
 mkdir -p "$LOG_DIR"
 mkdir -p "$EXPLOIT_DIR"
 
@@ -54,6 +57,9 @@ elif [ "${EUID}" -eq 0 ] || [ -n "${FIRMAE_BROWSER_USER:-}" ]; then
     trap browser_cleanup EXIT
     if browser_prepare "$FIRMAE_BROWSER_USER"; then
         browser_userns_warning
+        # what a killed analysis left there; browser_prepare holds the lock of all runs
+        find "${BROWSER_DIR%/*}" -mindepth 1 -maxdepth 1 -name 'run.*' ! -path "$BROWSER_DIR" \
+            -exec rm -rf --one-file-system -- {} + || true
         { time browser_as ./initializer.py "$BRAND" "$TARGET" > "$LOG_DIR/initializer_log" 2>&1 ; } 2> "$LOG_DIR/initializer_time" || rc=$?
     else
         rc=$?
@@ -98,4 +104,5 @@ elif grep -q ' 0$' "$LOG_DIR/steps"; then
 else
     RESULT=false
 fi
-echo "$RESULT" > "${LOG_DIR}/result"
+# run_mode.sh publishes the result itself, if the emulation is still running then
+echo "$RESULT" > "${FIRMAE_ANALYSIS_RESULT:-${LOG_DIR}/result}"

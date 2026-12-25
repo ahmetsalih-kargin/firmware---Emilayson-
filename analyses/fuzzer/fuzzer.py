@@ -472,7 +472,7 @@ def send_hnap_dummy(port, hnap, data="", header="", need_login=False):
     headers["Accept"] = "text/xml"
     headers["Referer"] = "http://" + TARGET + "/info/Login.html"
     cookies = {}
-    req = requests
+    session = None
     if need_login:
         global LOGIN_TYPE, SESSION
         if not SESSION:
@@ -483,7 +483,7 @@ def send_hnap_dummy(port, hnap, data="", header="", need_login=False):
                 hnap.split("/")[-1], login.PRIVATE_KEY
             )
         else:
-            req = SESSION
+            session = SESSION
     headers[
         "User-Agent"
     ] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/56.0.2924.76 Safari/537.36"
@@ -492,8 +492,10 @@ def send_hnap_dummy(port, hnap, data="", header="", need_login=False):
     headers["X-Requested-With"] = "XMLHttpRequest"
 
     try:
-        r = req.post(
+        r = login.request(
+            "post",
             "http://{}:{}/HNAP1/".format(TARGET, port),
+            session,
             headers=headers,
             data=data.encode(),
             cookies=cookies,
@@ -519,23 +521,27 @@ def send_http_dummy(port, uri, method, headers={}, params={}, need_login=False):
     headers[
         "User-Agent"
     ] = "Mozilla/5.0 (Windows NT 10.0; WOW64; Trident/7.0; Touch; rv:11.0) like Gecko"
-    req = requests
+    session = None
     if need_login:
         if not SESSION:
             LOGIN_TYPE, SESSION = login.get_session(BRAND, TARGET)
-        req = SESSION
+        session = SESSION
     headers["Referer"] = "http://{}/".format(TARGET)
     try:
         if method == "get":
-            r = req.get(
+            r = login.request(
+                "get",
                 "http://{}:{}{}".format(TARGET, port, uri),
+                session,
                 headers=headers,
                 params=params,
                 timeout=10.0,
             )
         elif method == "post":
-            r = req.post(
+            r = login.request(
+                "post",
                 "http://{}:{}{}".format(TARGET, port, uri),
+                session,
                 headers=headers,
                 data=params,
                 timeout=10.0,

@@ -1,5 +1,133 @@
 # FirmAE Test Raporu
 
+## 25 Aralık 2026 — Güvenlik düzeltmeleri
+
+Bu koşular [SECURITY.md](SECURITY.md) içindeki S34-S38 düzeltmelerini ölçer. İlk iki tablo incelemeden geçmiş kodu ölçer. Bu koşulardan sonra dört küçük düzeltme daha yapıldı. [Son kodun sonuçları](#son-kodun-sonuçları) onların altındadır. Her koşuda FirmAE'den bağımsız bir koruma, yerel ağa giden paketleri saydı. İlk iki tablodaki tüm koşularda sonuç 0 paketti.
+
+| Kontrol (WSL) | Sonuç |
+| --- | --- |
+| `-c` WNAP320 | Çıkış kodu 0, 412,9 saniye. `web` ve `ping` `true`. `init` değeri 24 Aralık'takiyle aynıydı. |
+| `-c` DIR-868L | Çıkış kodu 0, 446,2 saniye. `web` ve `ping` `true`. `init` değeri 24 Aralık'takiyle aynıydı. |
+| `-a` WNAP320 | Çıkış kodu 0, 178,2 saniye, `result=partial`. `initializer`, `nmap`, `fuzzer_ci` ve `fuzzer_bof` 0, `rsf` 127. RouterSploit alt modülü indirilmemişti. |
+| QEMU, nmap sırasında sonlandırıldı | Araçlar 1,0 saniye sonra kapandı. `emulation 50`, `result=partial`. |
+| QEMU, fuzzer sırasında sonlandırıldı | Araçlar 0,8 saniye sonra kapandı. `emulation 50`, `result=partial`. Yeni kural 1 paketi yakaladı. |
+| Yalnızca Python sürecine SIGTERM | Çıkış kodu 143. Tüm süreçler 1,8 saniyede kapandı. |
+| Sözde terminalde debug, Ctrl-C | Çıkış kodu 130, 0,9 saniye. |
+| Dosya adları | UTF-8 olmayan ve özel hazırlanmış adlar içeren küçük bir squashfs, gerçek PostgreSQL ile denendi. Veritabanına 28 satır yazıldı, adlar kaçış dizileriyle saklandı. Hiçbir dosya adından komut çalışmadı. Eski `tar2db.py` aynı imajda `UnicodeEncodeError` ile başarısız oldu. |
+| İmaj karşılaştırması | İki firmware'in eski ve yeni kodla oluşturulan imajları aynıydı. Adlar, izinler, sahipler, bağlar ve 20 MB'a kadar dosya içerikleri karşılaştırıldı. |
+
+| Kontrol (Docker, `fcore:24.04`, varsayılan seccomp) | Sonuç |
+| --- | --- |
+| `-ec` WNAP320 | Çıkış kodu 0, 427,0 saniye. |
+| `-ea` WNAP320 | Çıkış kodu 0, 201,7 saniye, `result=partial`. |
+| Koşu ortasında durdurma | 7,2 saniye. |
+| QEMU, fuzzer sırasında sonlandırıldı | Araçlar 0,7 saniye sonra kapandı. Yeni kural 1 paketi yakaladı. |
+
+### Son kodun sonuçları
+
+Aşağıdaki testler ve koşular 25 Aralık 2026'da dört küçük düzeltmeyi de içeren son kodla yapıldı.
+
+| Birim testleri | Sonuç |
+| --- | --- |
+| Tam birim paketi | 3.308 test geçti, 7 test atlandı, başarısız test yok. Süre 472 saniye. Atlananların dördü root yetkisi ister ve root ile yapılan koşularda geçti. Biri Windows'ta `wsl.exe` ister (`test_gui.py`). Kalan ikisi kurulu olmayan Scrapy'yi ister. |
+| Root işaretli testler | 2 test geçti. |
+| Root ile beş dosya | `test_image_py`, `test_extractuser`, `test_hwprofile_integration`, `test_lock_dirs` ve `test_infer_file` dosyalarında 223 test geçti, 2 test atlandı. Atlananlar root olmayan durumu sınar. |
+| Root ile, ayrı bir ağ ad alanında | `test_analysis_confinement` ve `test_guest_isolation` dosyalarında 36 test geçti. |
+
+| Gerçek koşu | Sonuç |
+| --- | --- |
+| WSL `-a` WNAP320, tam denetimle | Çıkış kodu 0, 594,9 saniye. `initializer`, `nmap`, `fuzzer_ci` ve `fuzzer_bof` 0, `rsf` 127. RouterSploit kurulu değildi. `result=partial`. Kalıntı bırakmadı. |
+| WSL `-a` WNAP320, fuzzer sırasında SIGKILL | Python ve `run_mode.sh` sonlandırıldı. Araçlar 0,1 saniye içinde kapandı. QEMU, TAP, yalıtım kuralları ve `REJECT` kuralı kaldı, bu nedenle adres sınırlı kaldı. Aynı imajın sonraki `-a` koşusu kalıntıları 1,1 saniye sonra kaldırdı ve normal bitti. Çıkış kodu 0, 179,5 saniye, adımlar ve sonuç aynı. |
+| WSL `-a` DIR-868L | **Normal bitmedi.** Ayrıntılar aşağıdadır. |
+| Docker `-ea` WNAP320, tam denetimle | Çıkış kodu 0, 617,3 saniye. Adımlar, sonuç ve portlar WSL ile aynı. Kalıntı bırakmadı. |
+| Docker `-ec` DIR-868L | Çıkış kodu 0, 455,0 saniye. `web` ve `ping` `true`. Yalıtım 5 IPv4 paketi düşürdü. Kalıntı bırakmadı. |
+| Yönlendirme değişikliği | Firmware'in ürettiği rastgele `code=` sayısı dışında tüm WNAP320 fuzzer günlükleri değişiklikten öncekilerle aynıydı. Her birinde 12 bulgu vardı. DIR-868L'de HNAP girişi bu değişiklikle çalıştı. |
+| Kalan kural | Gerçek iptables ile, emülasyon olmadan denendi. Artık çalışmayan bir imajın kuralı kaldırıldı ve yerine yeni analizin kuralı kuruldu. O imajın kilidi tutuluyorsa analiz, imajı belirten bir iletiyle reddedildi. |
+| Yerel ağ koruması | Hiçbir koşuda konuk adreslerine giden bir paket makineden çıkmadı. Korumayı sınamak için elle gönderilen pingler buna dahil değildir. |
+
+25 Aralık'taki tüm Docker koşuları Docker Desktop üzerinde `FIRMAE_DOCKER_DB_HOST=host.docker.internal` ve `FIRMAE_DB_PORT=5433` ayarlarıyla yapıldı. `docker inspect` çıktısı bunu doğruladı.
+
+**DIR-868L analizi.** Web denetimi geçti (`web` ve `ping` `true`), `initializer` ve `nmap` 0 ile bitti. İlk deneme elle gönderilen SIGTERM ile durduruldu ve yaklaşık 2 saniyede 143 ile çıktı. İkinci denemede fuzzer, `RouterSubnetMask=d34d542` değeriyle `SetRouterLanSettings` isteği gönderdi. Firmware bu değeri kabul etti ve kendi adresini kaldırdı (`ip addr del 192.168.0.1/24`, ardından boş maskeyle `ip addr add 192.168.0.1/`). Konuk bundan sonra ARP dahil hiçbir isteğe yanıt vermedi. QEMU yaklaşık 38 dakika sonra elle sonlandırıldı. Koşu 2.296,6 saniyede 0 ile çıktı ve kalıntı bırakmadı. `steps` dosyasında `initializer` 0, `nmap` 0 ve `emulation 50` vardı, sonuç `partial` oldu. Fuzzer adımları bu nedenle DIR-868L üzerinde sonuna kadar doğrulanmadı. Eksik [açık bulgular listesindedir](REFACTORING_PLAN.md).
+
+**Kapsam sınırı.** Analizlerde gerçek Chrome'u, chromedriver yerine yerel bir taklit sürdü, çünkü gerçek chromedriver indirilecekti. Eksik `ip` dosyasında 60 ile çıkış ve başka bir ana makineye yönlendirmenin reddi yalnızca birim testleriyle sınandı. DIR-868L analizi Docker'da koşulmadı. `-d`, `-r` ve `-b` son kodla koşulmadı. İlk tablodaki debug koşusu dört küçük düzeltmeden öncedir. WSL'de ayrı bir `-c` koşusu son kodla tekrarlanmadı, ancak tam web denetimi `-a` koşularının içinde çalıştı. Panel tarayıcıda kullanılmadı. Yerel Linux Docker denenmedi.
+
+## 24-25 Aralık 2026 — Docker Desktop ve WSL PostgreSQL
+
+Bu koşular `FIRMAE_DOCKER_DB_HOST` ayarını ölçer. Gerçek Docker Desktop ve WSL'nin 5433 portundaki kendi PostgreSQL sunucusu kullanıldı. Geçici veritabanı kurulmadı. Ayar geliştirilirken kod değişti, bu nedenle her satır ölçtüğü kodu belirtir. Sıra ilk hali, birinci ara sürüm, ikinci ara sürüm ve son koddur. İkinci ara sürüm, son üç küçük düzeltmeden önceki koddur.
+
+| Kontrol | Kod | Sonuç |
+| --- | --- | --- |
+| `-ec` WNAP320, ayarla ilk koşu | İlk hali | Çıkış kodu 0, 431 saniye. `web` ve `ping` `true`, adres `192.168.0.100`. |
+| Geçersiz 9 değer | Birinci ara sürüm | 84-143 ms içinde 1 ile çıktı. Hiçbir konteyner olayı oluşmadı. |
+| Çözümlenemeyen ad | Birinci ara sürüm | 23,9 saniye sonra 1 ile çıktı. |
+| Ayar verilmeden `-ec` | İkinci ara sürüm | 22,4 saniye sonra 1 ile çıktı. Neden: `Connection refused`. |
+| Bu hatadan hemen sonra doğru ayarla koşu | İkinci ara sürüm | Çıkış kodu 0, 34,6 saniye. |
+| Kayıtlı ama arşivi olmayan imaj, yanıt vermeyen adres | İkinci ara sürüm | 34,5 saniye sonra 1 ile çıktı. |
+| `-ec` WNAP320 | Son kod | Çıkış kodu 0, 34,9 saniye. Kayıtlı sonuç kullanıldı. |
+| Yanlış parola | Son kod | 22,7 saniye sonra 1 ile çıktı ve nedeni bildirdi. Parola hiçbir günlükte görünmedi. |
+| Terminal kaçış dizileri gönderen sahte PostgreSQL sunucusu | Son kod | `-ec` 22,2 saniye sonra 1 ile çıktı. Çıktıda denetim karakteri yoktu. |
+| Terminalde `-er` | Son kod | Kabuk 8,6 saniyede açıldı. Konuğun web servisi 38,5. saniyede HTTP 200 döndürdü. Kabuktan çıkıldıktan 4,8 saniye sonra 0 ile bitti ve kalıntı bırakmadı. |
+| Terminalde `-er`, ayar verilmeden | Son kod | Kabuk açıldı ama emülasyon çalışmadı. Hata yalnızca `scratch/<firmware>.log` dosyasına yazıldı ve yardımcı 0 ile çıktı. Bu davranış değiştirilmedi ([bilinen sınırlar](README.md#bilinen-sınırlar)). |
+| Tam birim paketi | Son kod | 3.227 test geçti, 6 test atlandı, başarısız test yok. Süre 401 saniye. |
+
+**Kapsam sınırı.** Ara sürümlerin satırları son kodla tekrarlanmadı. Bu ayarla şunlar denenmedi:
+
+- Yerel Linux Docker Engine ve gerçek bir IPv6 adresi.
+- `-ea`, `-ed` ve `.list` koşuları. (`-ea` [25 Aralık'ta denendi](#son-kodun-sonuçları).)
+- Varsayılandan farklı, doğru bir parola.
+- Son kodla yeni bir imajın ilk koşusu.
+- Panelden başlatılan gerçek emülasyon.
+
+## 24 Aralık 2026 — Gerçek Docker denemesi
+
+Akşam yapılan deneme `65367ec` commit'ini ve `docker-helper.py` dosyasına eklenen durdurma düzeltmesini ölçer. Koşular Docker Desktop ile WSL Ubuntu üzerinde, root olarak ve ayrı bir süreç grubunda başlatıldı. Konteyner sınırları 3g bellek, 4 CPU ve 1024 görevdi. Başarılı koşuların tümü geçici bir PostgreSQL konteyneri ve yönlendirici kullandı. Bunlar sonra kaldırıldı.
+
+**İmaj.** Yeni `fcore:24.04` imajı 5,13 GB'dir ve Ubuntu 24.04.5 kullanır. Derleme üçüncü denemede bitti, önceki ikisini bellek koruması durdurdu. Toplam süre 957 saniye. İmajda nmap 7.94SVN, Chrome 159.0.8154.112, Selenium 4.27.1, QEMU 8.2.2, Binwalk 2.3.4 ve Python 3.12.3 var.
+
+| Kontrol (düzeltmeden önceki yardımcı) | Sonuç |
+| --- | --- |
+| `-ec` WNAP320 | Çıkış kodu 0, 430 saniye. `web` ve `ping` `true`, adres `192.168.0.100`. |
+| `-ec` DIR-868L | Çıkış kodu 0, 466 saniye. Adres `192.168.0.1`. |
+| `-ea` WNAP320 | Çıkış kodu 0, 202 saniye, `result=partial`. `initializer`, `nmap`, `fuzzer_ci` ve `fuzzer_bof` 0, `rsf` 127. RouterSploit alt modülü indirilmemişti. |
+| `-er` durdurma | SIGTERM'den 29,0 saniye sonra 143, SIGINT'ten 29,1 saniye sonra kabukta 130 ile bitti. İşlem hattının kendi temizliği çalışmadı. |
+| `-ec` durdurma | Loop aygıtı bağlıyken gönderilen SIGTERM'den 5,4 saniye sonra 143 ile çıktı ve loop aygıtı serbest kaldı. Başlangıçtan yaklaşık 1, 2, 2,5 ve 3,8 saniye sonra gönderilen SIGTERM'de koşu 5 saniyeden kısa sürede bitti ve konteyner kalmadı. |
+
+| Kontrol (düzeltmeden sonraki yardımcı) | Sonuç |
+| --- | --- |
+| `-er` durdurma | SIGTERM'den 5,3 saniye sonra 143 ile çıktı. İşlem hattı yaklaşık 1 saniyede kapandı. |
+| `-ea` durdurma | Tarayıcı adımında gönderilen SIGTERM'den 6,2 saniye sonra 143 ile çıktı. |
+| `-ea` WNAP320 | Çıkış kodu 0, 245 saniye. Adım sonuçları aynı, `result=partial`. Günlükler tamdı, imaj ayrıldı ve loop aygıtı boşaldı. Koşu sinyal gönderilmeden bittiği için normal bitiş anındaki sinyali sınamadı. |
+| `-ea` DIR-868L | **Tamamlanmadı.** `initializer` 0, `nmap` 0. `fuzzer_ci` adımında bellek koruması koşuyu durdurdu, çünkü Windows'ta boş bellek 0,8 GB'ye düştü. |
+| `-ec` WNAP320, ikinci kez | Çıkış kodu 0, 37 saniye. Kayıtlı sonuç kullanıldı. |
+| Tam birim paketi | 3.129 test geçti, 6 test atlandı, başarısız test yok. Süre 425 saniye. Atlananların dördü root yetkisi, ikisi Scrapy ister. Yalnızca root ile çalışan testler tekrarlanmadı. |
+
+| Diğer kontroller | Sonuç |
+| --- | --- |
+| `-ed` | Sözde terminalde konuktaki `id` komutu `uid=0` verdi. Ctrl-C ile kapandı, çıkış kodu 0. Yardımcının hangi sürümüyle koşulduğu kaydedilmedi. |
+| Veritabanı yalnızca WSL'de, port 5433 | 24 saniye sonra 1 ile çıktı. İleti: `container failed to connect to the hosts' postgresql`. |
+| Konteyner yetkileri | Ayrıcalıklı değildi. `NET_ADMIN`, `SYS_ADMIN` ve `SYS_PTRACE` eklenmiş, `AUDIT_WRITE` ve `NET_BIND_SERVICE` kaldırılmıştı. `no-new-privileges` açıktı. Aygıt olarak yalnızca `/dev/net/tun`, loop için tek numara verilmişti. Proje ve firmware dizinleri yazmayı reddetti. |
+| QEMU | Tüm iş parçacıkları UID 996 ile çalıştı. `CapEff=0`, `NoNewPrivs=1` ve `Seccomp=2` okundu. |
+| Chrome | `firmae-browser` hesabıyla, `CapEff=0` ile ve `--no-sandbox` olmadan çalıştı. `browser_user.sh` ile açılan `chrome://sandbox` sayfası "You are adequately sandboxed" yazdı. Bu sandbox kullanıcı ad alanlarını gerektirir. Docker'ın seccomp profili buna yalnızca konteynerde `SYS_ADMIN` olduğu için izin verir. Bu yetki olmadan `unshare -U` reddedildi. |
+| `SYS_PTRACE` | Yetki varken root QEMU'nun 17 dosya tanıtıcısını okudu ve `ss -p` QEMU'yu gösterdi. Yetki yokken 0 tanıtıcı okundu. |
+| Tarama trafiği | Konteynerin `eth0` arayüzünde `192.168.0.0/24` için eklenen sayaçlı DROP kuralı, WNAP320 ve DIR-868L analizlerinde 0 paket saydı. Bu aralığa giden tarama trafiği `eth0` üzerinden çıkmadı. |
+| Temizlik | Konteynerler, birimler, ağlar, loop aygıtları, TAP arayüzleri ve FirmAE kuralları koşulardan önceki gibiydi. Docker Desktop'ın `/mnt/wsl/docker-desktop-bind-mounts` altındaki 5 bağlama girdisi kaldı. Kalıntı denetimi ilk koşudan sonra bu dizini kapsam dışı bıraktı. |
+
+**Bu denemede görülen sınırlar.**
+
+- Bu denemede Docker modu veritabanı için sabit `172.17.0.1` adresini kullanıyordu. Docker Desktop'ta WSL içindeki PostgreSQL'e bu adresten ulaşılamaz. Konteynerden `host.docker.internal:5433` adresine yalnızca TCP bağlantısı denendi ve kabul edildi. (Sonradan giderildi: adres `FIRMAE_DOCKER_DB_HOST` ile [ayarlanır](#24-25-aralık-2026--docker-desktop-ve-wsl-postgresql).)
+- İmajda chromedriver yoktur. Selenium Manager onu her analizde çalışma anında indirir. Sonuçları [README'de](README.md#bilinen-sınırlar) açıklanır.
+- Yardımcı, sonuç dosyası oluşunca konteyneri durdurur. İşlem hattı o sırada hâlâ temizlik yapıyorsa (yaklaşık 0,6 saniyelik aralık) günlüğünün son satırları ve `time_analyze` kaybolabilir. Bu durumda eski `time_analyze` değeri kalır. Sonuç ve adım günlükleri tamdı. Önceki yardımcı da böyle davranıyordu.
+- Analiz ve debug modunda durdurma sırasında `emulate.sh` ikinci bir SIGTERM alır ve kendi temizliği yarıda kalır. Kalanı işlem hattının `release_emulation` adımı yapar. Bu, gerçek koşuda değil taklit süreçlerle gözlendi. (Sonradan giderildi: `emulate.sh` temizliği başladıktan sonra gelen sinyalleri yok sayar.)
+
+**Kapsam sınırı.** Şunlar denenmedi:
+
+- Tamamlanmış DIR-868L analizi ve RouterSploit.
+- `initializer` adımının kurulum sihirbazını geçmesi. İki firmware'de de sihirbaz bulunmadı.
+- Docker'da DHCP ve mipsel imajları, `.list` ve paralel koşular, `FIRMAE_HWMOCK`.
+- Paneldeki Docker düğmeleri. Terminale bağlı `-er` sonradan [denendi](#24-25-aralık-2026--docker-desktop-ve-wsl-postgresql).
+- Yeni loop aygıtı ekleme (`LOOP_CTL_ADD`), yerel Linux Docker ana makineleri ve AppArmor.
+- `install.sh`.
+
 ## 23 Aralık 2026 — Tam paket ve gerçek firmware koşuları
 
 Tablo `8c4b80b` commit'indeki kodu ölçer. Sonraki inceleme düzeltmeleri bu sonuçlara dahil değildir. Koşular WSL üzerinde yapıldı.
@@ -13,11 +141,11 @@ Tablo `8c4b80b` commit'indeki kodu ölçer. Sonraki inceleme düzeltmeleri bu so
 | QEMU yetkileri | İlk ve son QEMU'nun tüm iş parçacıkları `firmae-qemu` UID/GID değerleriyle çalıştı. `CapEff=0`, `NoNewPrivs=1` ve `Seccomp=2` okundu. Süreç yalnızca başlangıçta yaklaşık 0,2 saniye root olarak kaldı. |
 | Temizlik | Koşulardan sonra süreç, loop aygıtı, bağlama, ağ arayüzü veya güvenlik duvarı kuralı kalmadı. |
 
-**Kapsam sınırı.** `firmae-qemu` hesabı özel bir bağlama ad alanında sağlandı. `install.sh` çalıştırılmadı. Koşular gerçek Docker'da yapılmadı.
+**Kapsam sınırı.** `firmae-qemu` hesabı özel bir bağlama ad alanında sağlandı. `install.sh` çalıştırılmadı. Koşular gerçek Docker'da yapılmadı. Docker [24 Aralık akşamı](#24-aralık-2026--gerçek-docker-denemesi) denendi.
 
 ### İnceleme düzeltmelerinden sonra
 
-24 Aralık 2026 koşuları da WSL üzerinde yapıldı. İlk tablo düzeltmelerin son halini ölçer.
+24 Aralık 2026 koşuları da WSL üzerinde yapıldı. İlk tablo düzeltmelerin son halini ölçer. Docker durdurma düzeltmesi bu koşulardan sonra eklendi.
 
 | Kontrol (son kod) | Sonuç |
 | --- | --- |
@@ -31,7 +159,7 @@ Tablo `8c4b80b` commit'indeki kodu ölçer. Sonraki inceleme düzeltmeleri bu so
 | Analiz, nmap yerine küçük bir taklit program | `initializer` 1, `nmap` 0, `fuzzer_ci` 0, `fuzzer_bof` 0, `rsf` 127. `result=partial`. |
 | Analizi durdurma | Fuzzer sırasında gönderilen SIGINT'ten 0,4 saniye sonra 130 ile çıktı. `fuzzer_image` kaldırıldı. |
 
-İkinci tablo düzeltmelerin ilk halini ölçer. `pipeline.py`, `check.py`, `docker-helper.py` ve GUI bu koşulardan sonra yeniden değişti. Aşağıdaki koşular son kodla tekrarlanmadı.
+İkinci tablo düzeltmelerin ilk halini ölçer. `pipeline.py`, `check.py`, `docker-helper.py` ve GUI bu koşulardan sonra yeniden değişti. Aşağıdaki koşular son kodla WSL üzerinde tekrarlanmadı. DIR-868L ve debug modu aynı akşam Docker'da koşuldu.
 
 | Kontrol (düzeltmelerin ilk hali) | Sonuç |
 | --- | --- |
@@ -45,7 +173,7 @@ Tablo `8c4b80b` commit'indeki kodu ölçer. Sonraki inceleme düzeltmeleri bu so
 
 Hiçbir koşudan sonra süreç, loop aygıtı, bağlama, ağ arayüzü, güvenlik duvarı kuralı veya systemd scope'u kalmadı.
 
-**Kapsam sınırı.** Şunlar denenmedi:
+**Kapsam sınırı.** Bu koşularda şunlar denenmedi. Docker, nmap ve Chrome aynı akşam [Docker'da denendi](#24-aralık-2026--gerçek-docker-denemesi).
 
 - Gerçek Docker: imaj derleme, konteynerler, loop seçimi ve `SYS_PTRACE`.
 - Gerçek nmap, Chrome/Selenium ve RouterSploit.
@@ -1016,7 +1144,7 @@ Kod: `firmae/hwserial.py` + `firmae/hwprofile.py` (6.2, komut satırı izi), `fi
 
 **S7 — bayrak başına kanıt (daraltılmış mod).** Varsayılan: `--cap-add SYS_ADMIN --cap-add NET_ADMIN --device /dev/loop-control --device /dev/net/tun --device-cgroup-rule 'b 7:* rmw'` (`--privileged` ve `-v /dev:/dev` yok).
 
-> **Güncel bayraklar farklıdır.** Tablo 18 Kasım'daki seti ölçer. Güncel ana konteyner `/dev/loop-control` ve `b 7:*` yerine yalnızca seçilen loop numarasının iznini alır. `SYS_PTRACE` ve `no-new-privileges` eklendi, `NET_BIND_SERVICE` ve `AUDIT_WRITE` kaldırıldı, `FIRMAE_DOCKER_PRIVILEGED=1` reddedilir. Güncel set için bayrak başına ölçüm yapılmadı. Ayrıntı: [S7](SECURITY.md).
+> **Güncel bayraklar farklıdır.** Tablo 18 Kasım'daki seti ölçer. Güncel ana konteyner `/dev/loop-control` ve `b 7:*` yerine yalnızca seçilen loop numarasının iznini alır. `SYS_PTRACE` ve `no-new-privileges` eklendi, `NET_BIND_SERVICE` ve `AUDIT_WRITE` kaldırıldı, `FIRMAE_DOCKER_PRIVILEGED=1` reddedilir. Güncel set için tüm bayraklar tek tek ölçülmedi. `SYS_PTRACE` [24 Aralık 2026'da](#24-aralık-2026--gerçek-docker-denemesi) ölçüldü. Ayrıntı: [S7](SECURITY.md).
 
 Her bayrak, çalışan gerçek bir konteynerde (fcore:24.04, Docker Desktop/WSL2, 2026-11-18) sırayla çıkarılarak ölçüldü. Her turda şunlar denendi: 64 MB imaj, fdisk, add_partition, mkfs.ext2, mount, imaj içinde mknod+chroot, umount, e2fsck, tunctl, VLAN, ip addr, iptables/ip6tables ekle/sil, QEMU'nun TAP açması.
 

@@ -1,9 +1,9 @@
 #!/bin/bash
-# The terminal-bound modes of run.sh -- analyze, debug, run, boot -- unchanged
-# apart from taking their inputs as arguments (they used to be variables of the
-# enclosing script). Called by firmae/pipeline.py after the emulation is ready;
-# it stays shell because these modes are interactive (private serial console) and run
-# in the user's terminal process group, so Ctrl-C reaches them as before.
+# The modes of run.sh that follow the emulation check -- analyze, debug, run, boot.
+# Called by firmae/pipeline.py after the emulation is ready; it stays shell because
+# debug, run and boot are interactive (private serial console) and run in the
+# user's terminal process group, so Ctrl-C reaches them as before. analyze has a
+# session of its own; the pipeline sends it SIGTERM.
 #
 # usage: run_mode.sh <mode> <IID> <ARCH> <BRAND> <IP> <WEB_RESULT> <PING_RESULT> <PSQL_IP>
 
@@ -46,7 +46,7 @@ if grep -sq true "${WORK_DIR}/isDhcp"; then
 fi
 
 # background helpers must not outlive us (SIGTERM from the pipeline, Ctrl-C)
-trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
+trap 'trap "" INT TERM HUP; kill $(jobs -p) 2>/dev/null || true; wait' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
@@ -59,30 +59,105 @@ if [ "${OPTION}" = "analyze" ]; then
     # ================================
     # analyze firmware (check vulnerability)
     # ================================
+    # firmae/pipeline.py gives us its image lock as stdin. We and `unshare` below
+    # hold it: a new run of this image cannot start before the last tool is gone.
+    exec 9<&0 < /dev/null
+    LOG_DIR=${WORK_DIR}/analysis_log
+    mkdir -p "${LOG_DIR}"
+    rm -f "${LOG_DIR}/result" "${LOG_DIR}/result.new" "${LOG_DIR}/steps"     # an earlier run's
+
+    # end_early <exit code> <reason>: the analysis did not run, or not to its end.
+    # Recorded like a failed step, so the result is never "true".
+    end_early () {
+        echo -e "[\033[31m-\033[0m] ${2}" >&2
+        echo "emulation ${1}" >> "${LOG_DIR}/steps"
+        if grep -q ' 0$' "${LOG_DIR}/steps"; then echo partial; else echo false; fi > "${LOG_DIR}/result.new"
+        mv "${LOG_DIR}/result.new" "${LOG_DIR}/result"
+    }
+
     if ${USER_NET}; then
-        echo -e "[\033[31m-\033[0m] Analysis is not supported for DHCP/user-network images:" \
-                "the tools would target 127.0.0.1, i.e. the host's own services (the guest is" \
-                "reachable only through the ports in ${WORK_DIR}/hostfwd)" >&2
+        end_early ${EXIT_ANALYSIS} "Analysis is not supported for DHCP/user-network images:\
+ the tools would target 127.0.0.1, i.e. the host's own services (the guest is\
+ reachable only through the ports in ${WORK_DIR}/hostfwd)"
         exit ${EXIT_ANALYSIS}
     fi
     if [ "${WEB_RESULT}" = true ]; then
+        # Whatever talks to the guest's address here runs as root, and without this
+        # emulation that address can be another device: confine_analysis keeps the
+        # packets on our TAP, and in a PID namespace nothing can outlive us
+        # (setpriv: SIGKILL when we die, however that happens).
+        CONTAINED=(setpriv --pdeathsig KILL -- unshare --pid --fork --kill-child --mount-proc --
+                   env "FIRMAE_ANALYSIS_RESULT=${LOG_DIR}/result.new")
+        EMU_PID=""
+        end_analysis () {
+            trap '' INT TERM HUP PIPE      # a second signal must not cut this short
+            set +e
+            stop_analysis "${IID}"         # first the tools, then the emulation,
+            kill $(jobs -p) 2>/dev/null
+            [ -z "${EMU_PID}" ] || wait_for_exit "${EMU_PID}" 20
+            release_analysis "${IID}"      # and only then the rule
+        }
+        trap end_analysis EXIT
+
+        # await <job> <PID>: wait for our background job; fails as soon as process
+        # <PID> is gone. `wait`, unlike a foreground sleep, lets our traps run at once.
+        await () {
+            while kill -0 "${1}" 2>/dev/null && kill -0 "${2}" 2>/dev/null; do
+                sleep 1 &
+                wait $! || true
+            done
+            kill -0 "${2}" 2>/dev/null
+        }
+
         echo "[*] Waiting web service..."
-        "${WORK_DIR}/run_analyze.sh" &
+        IP=`cat "${WORK_DIR}/ip"` || IP=""          # refused by confine_analysis
+        if ! confine_analysis "${IID}" "${IP}"; then
+            end_early ${EXIT_ANALYSIS} "Analysis refused (see above)"
+            exit ${EXIT_ANALYSIS}
+        fi
+        "${WORK_DIR}/run_analyze.sh" 9<&- &
         EMU_PID=$!
-        IP=`cat "${WORK_DIR}/ip"`
-        check_network "${IP}" false
+        "${CONTAINED[@]}" bash -c 'source ./firmae.config && check_network "$1" false' _ "${IP}" \
+            > "${LOG_DIR}/web_check" &
+        CHECK_PID=$!
+        if ! await "${CHECK_PID}" "${EMU_PID}"; then
+            end_early ${EXIT_UNREACHABLE} "The emulation ended before its web service answered; nothing was analyzed"
+            exit ${EXIT_UNREACHABLE}
+        fi
+        if ! wait "${CHECK_PID}"; then
+            end_early ${EXIT_ANALYSIS} "The web check could not run (see above); nothing was analyzed"
+            exit ${EXIT_ANALYSIS}
+        fi
+        cat "${LOG_DIR}/web_check"
+        read -r _ _ WEB _ < "${LOG_DIR}/web_check" || WEB=""
+        QEMU_PID=`qemu_pids "${IID}"`
+        DEV=`guest_route_dev "${IP}"`
+        if [ "${WEB}" != true ] || [ -z "${QEMU_PID}" ]; then
+            end_early ${EXIT_UNREACHABLE} "Web unreachable: the emulation of this run does not answer; nothing was analyzed"
+            exit ${EXIT_UNREACHABLE}
+        fi
+        if [[ "${DEV}" != "`tap_prefix "${IID}"`"* ]]; then
+            end_early ${EXIT_ANALYSIS} "${IP} is reached through ${DEV:-no device}, not through this image's TAP; nothing was analyzed"
+            exit ${EXIT_ANALYSIS}
+        fi
 
         echo -e "[\033[32m+\033[0m] start pentest!"
-        cd analyses
-        ./analyses_all.sh "${IID}" "${BRAND}" "${IP}" "${PSQL_IP}"
-        cd -
+        (cd analyses && exec "${CONTAINED[@]}" ./analyses_all.sh "${IID}" "${BRAND}" "${IP}" "${PSQL_IP}") &
+        TOOLS_PID=$!
+        if ! await "${TOOLS_PID}" "${QEMU_PID}"; then
+            stop_analysis "${IID}"
+            end_early ${EXIT_UNREACHABLE} "The emulation ended during the analysis; the remaining steps were not run"
+        elif ! wait "${TOOLS_PID}" || ! mv "${LOG_DIR}/result.new" "${LOG_DIR}/result"; then
+            end_early ${EXIT_ANALYSIS} "The analysis tools stopped with an error (see above)"
+            exit ${EXIT_ANALYSIS}
+        fi
 
         sync
         # only this image's QEMU; then let run_analyze.sh tear its network down
         stop_qemu "${IID}"
         wait_for_exit "${EMU_PID}" 30
     else
-        echo -e "[\033[31m-\033[0m] Web unreachable"
+        end_early ${EXIT_UNREACHABLE} "Web unreachable"     # the pipeline sets the exit code
     fi
 
 elif [ "${OPTION}" = "debug" ]; then

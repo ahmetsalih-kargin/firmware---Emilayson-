@@ -11,6 +11,7 @@ import json
 import re
 import scripts.util as util
 from firmae import MANAGED_CONTAINER_LABEL
+from firmae.dbhost import is_db_host
 from scripts.procgroup import raise_on_sigterm
 import multiprocessing as mp
 import logging, coloredlogs
@@ -225,6 +226,17 @@ def docker_limit_args(environ=None):
     return args
 
 
+def check_db_host(environ=None):
+    """FIRMAE_DOCKER_DB_HOST: the database's address as seen from the container
+    (used by firmae.config there; unset or "" = its 172.17.0.1). The value is not
+    repeated in the error: a pasted connection string would show its password."""
+    environ = os.environ if environ is None else environ
+    value = environ.get("FIRMAE_DOCKER_DB_HOST")
+    if value and not is_db_host(value):
+        raise DockerSetupError("FIRMAE_DOCKER_DB_HOST must be one IPv4 or IPv6 address or one "
+                               "host name such as host.docker.internal (no port, no list, no URL)")
+
+
 def refuse_host_only_limits(environ=None):
     """FIRMAE_QEMU_* (cgroup limits via systemd-run) only work in host mode; here
     they would be silently ignored, so refuse instead."""
@@ -269,10 +281,12 @@ class docker_helper:
     RUN_IN_CONTAINER = 'cd /work/FirmAE && ./run.sh "$1" "$2" "/work/firmwares/$3"'
 
     # settings handed to the container when set on the host: the database
-    # password, the database port (FIRMAE_DB_PORT; unset = PostgreSQL's 5432)
-    # and the extraction quota (FIRMAE_EXTRACT_TMP_MIB). The host side (get_iid
-    # below) reads the database variables through scripts/util.py.
-    PASSED_ENV = ("FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT", "FIRMAE_EXTRACT_TMP_MIB")
+    # password, the database port (FIRMAE_DB_PORT; unset = PostgreSQL's 5432),
+    # its address for the container (check_db_host) and the extraction quota
+    # (FIRMAE_EXTRACT_TMP_MIB). The host side (get_iid below) reads password and
+    # port through scripts/util.py, and always connects to 127.0.0.1.
+    PASSED_ENV = ("FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT", "FIRMAE_DOCKER_DB_HOST",
+                  "FIRMAE_EXTRACT_TMP_MIB")
 
     def get_container_list(self, with_pause=False):
         lines = sp.check_output(["docker", "ps"]).decode().split('\n')[1:-1]
@@ -289,6 +303,14 @@ class docker_helper:
     # detach whatever loop device it attached and still holds. Loop devices are
     # the kernel's, not the container's: `docker stop` alone leaves an attached
     # one behind on the Docker host (measured).
+    # SIGTERM goes to the pipeline's process group (its `docker exec` session), as
+    # the GUI's Stop does on the host: run_mode.sh runs its tool in the foreground
+    # and bash holds its trap back until that ends, so with a signal to python alone
+    # the pipeline outlived STOP_GRACE_SECONDS and was killed uncleaned (measured).
+    # "[p]ython3": the pattern does not match this script's own command line.
+    STOP_PIPELINE = (
+        'for p in $(pgrep -f "[p]ython3 -m firmae"); do ps -o pgid= -p "$p"; done | sort -u | '
+        '{ rc=1; while read -r g; do [ "$g" -gt 1 ] && kill -TERM -- "-$g" && rc=0; done; exit $rc; }')
     STOP_GRACE_SECONDS = 20
     RELEASE_LOOPS = 'cd /work/FirmAE && source ./firmae.config && release_container_loops'
 
@@ -300,7 +322,7 @@ class docker_helper:
             except (OSError, sp.SubprocessError) as e:
                 logging.debug("[*] %s: %s: %s", container_name, argv[0], e)
                 return None
-        if in_container(["pkill", "-TERM", "-f", "python3 -m firmae"], 30) == 0:
+        if in_container(["bash", "-c", self.STOP_PIPELINE], 30) == 0:
             for _ in range(self.STOP_GRACE_SECONDS):
                 if not self.pipeline_running(container_name):
                     break
@@ -368,6 +390,7 @@ class docker_helper:
         not emulate is a normal result and still ok."""
         firmware_root = os.path.dirname(firmware_path)
         firmware = os.path.basename(firmware_path)
+        check_db_host()                                   # DockerSetupError: no container yet
         # passed by name only (`-e NAME`): the value never shows up in `ps`
         env_args = []
         for name in self.PASSED_ENV:
@@ -394,11 +417,16 @@ class docker_helper:
                 logging.error("[-] %s: run.sh %s exited with status %s", docker_name, mode, rc)
             return docker_name, rc == 0
         else:
-            # background inside the container; output goes to scratch/<fw>.log
+            # background inside the container; output goes to scratch/<fw>.log. The log
+            # of an earlier failed run must not be read as this run's (database_failed).
+            # Run mode never reads it, and scratch/ may belong to root
+            firmware_log = os.path.join(self.firmae_root, "scratch", firmware + ".log")
+            if mode != "-r":
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(firmware_log)
             sp.check_output(["docker", "exec", "-d", docker_name, "bash", "-c",
                              self.RUN_IN_CONTAINER + ' > "/work/FirmAE/scratch/$3.log" 2>&1',
                              "_", mode, brand, firmware])
-        firmware_log = os.path.join(self.firmae_root, "scratch", firmware + ".log")
 
         if mode == "-r":
             # the status of the user's last command is not a failure of ours
@@ -412,6 +440,9 @@ class docker_helper:
         iid = ""
         for _ in range(self.IID_WAIT_SECONDS):
             time.sleep(1)
+            # first: an earlier run may have registered the image already
+            if self.database_failed(docker_name, firmware_log):
+                return docker_name, False
             try:
                 iid = util.get_iid(firmware_path, "127.0.0.1")
             except Exception as e:
@@ -419,15 +450,6 @@ class docker_helper:
                 iid = ""
             if iid:
                 break
-            try:
-                with open(firmware_log) as f:
-                    f.readline()
-                    last_line = f.readline()
-            except OSError:
-                last_line = ""
-            if last_line.find("container failed") != -1:
-                logging.error("[-] %s container failed to connect to the hosts' postgresql", docker_name)
-                return docker_name, False
 
         if not iid:
             logging.error("[-] %s getting iid failed.", docker_name)
@@ -439,12 +461,17 @@ class docker_helper:
             time.sleep(1)
             if os.path.exists(tgz_path):
                 break
+            if self.database_failed(docker_name, firmware_log):
+                return docker_name, False
         else:
             logging.error("[-] %s extraction failed.", docker_name)
             return docker_name, False
 
         # check
         emulation_result = self.check_result(firmware, docker_name, brand, iid, True, since=t0)
+        # an address that does not answer is reported only after libpq's timeout
+        if not emulation_result and self.database_failed(docker_name, firmware_log):
+            return docker_name, False
         time_elapsed = time.time() - t0
 
         work_dir = os.path.join(self.firmae_root, "scratch", str(iid))
@@ -485,6 +512,26 @@ class docker_helper:
             logging.error("[-] %s (%d) emulation failed. (%0.4fs)", docker_name, iid, time_elapsed)
 
         return docker_name, True
+
+    # Characters read of one log line. The database message has at most about 1500:
+    # util.py's reason (1000), the address (253) and the fixed text
+    LOG_LINE_MAX = 2000
+
+    def database_failed(self, docker_name, firmware_log):
+        """True, and logged, when the container could not connect to the database:
+        firmae/pipeline.py says so, with the address, in the second line of its log.
+        The container writes that file, so its text is bounded and made printable."""
+        try:
+            with open(firmware_log, errors="replace") as f:
+                f.readline(self.LOG_LINE_MAX)
+                line = f.readline(self.LOG_LINE_MAX)
+        except OSError:
+            return False
+        start = line.find("container failed")
+        if start == -1:
+            return False
+        logging.error("[-] %s %s", docker_name, util.printable(line[start:].strip()))
+        return True
 
     def run_command(self, core, cmd):
         """Run the user's own command string in a container (`-c` mode)."""
@@ -646,6 +693,7 @@ def main():
             hwmock_env_args(firmae_root)      # a bad setting stops here, before any container
             max_parallel()
             docker_limit_args()
+            check_db_host()
             refuse_host_only_limits()
         except DockerSetupError as e:
             logging.error("[-] %s", e)

@@ -218,6 +218,25 @@ def test_leftover_processes_of_the_user_are_killed(tree):
     assert (tree / "log" / "pkill_calls").read_text().splitlines()[0] == "-KILL -U %d" % ME.pw_uid
 
 
+def test_directories_of_killed_runs_are_removed(tree):
+    """run_mode.sh ends the tools with SIGKILL when the emulation is gone: no cleanup."""
+    (tree / "bbase/run.OLDOLDOL/profile").mkdir(parents=True)
+    (tree / "bbase/other").mkdir()
+    (tree / "bbase").chmod(0o711)
+    _, steps, _ = run_all(tree, FIRMAE_BROWSER_USER=ME.pw_name)
+    assert steps["initializer"] == "0"
+    assert os.listdir(str(tree / "bbase")) == ["other"]
+
+
+def test_the_browser_does_not_get_the_image_lock(tree):
+    """fd 9 of run_mode.sh; Chrome could release it (flock is shared)."""
+    (tree / "image.lock").touch()
+    (tree / "open9").write_text("exec 9< %s; unset BASH_ENV\n" % (tree / "image.lock"))
+    _, steps, _ = run_all(tree, FIRMAE_BROWSER_USER=ME.pw_name, BASH_ENV=str(tree / "open9"))
+    assert steps["initializer"] == "0"
+    assert "image.lock" not in (tree / "log" / "initializer_proc").read_text()
+
+
 def test_survivors_stop_the_initializer(tree):
     (tree / "log" / "pgrep_live").write_text("100000")
     res, steps, _ = run_all(tree, FIRMAE_BROWSER_USER=ME.pw_name)

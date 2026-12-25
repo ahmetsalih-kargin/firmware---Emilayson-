@@ -2,6 +2,7 @@
 (REFACTORING_PLAN 2.6, SECURITY.md S6). Docker itself is never called."""
 
 import importlib.util
+import io
 import os
 import signal
 import subprocess
@@ -29,6 +30,8 @@ def dh(repo_root, tmp_path, monkeypatch):
         assert not kwargs.get("shell"), "shell=True used"
         assert isinstance(argv, list), "command passed as a string"
         calls.append(argv)
+        if argv[:3] == ["docker", "exec", "-d"] and helper.container_log is not None:
+            (tmp_path / "scratch" / (argv[-1] + ".log")).write_bytes(helper.container_log)
         return b"CONTAINER ID   IMAGE   NAMES\n"
 
     monkeypatch.setattr(mod.sp, "check_output", fake)
@@ -46,8 +49,8 @@ def dh(repo_root, tmp_path, monkeypatch):
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
     monkeypatch.setattr(mod.util, "get_iid", lambda path, ip: "")
     (tmp_path / "scratch").mkdir()
-    (tmp_path / "scratch" / (EVIL + ".log")).write_text("[*] start\n\n")
     helper = mod.docker_helper(str(tmp_path))
+    helper.container_log = b"[*] start\n\n"        # what the container writes when it starts
     monkeypatch.setattr(mod, "available_loop", lambda: "5")
     calls.clear()
     handlers = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
@@ -116,6 +119,20 @@ def test_run_mode_on_a_terminal_starts_the_pipeline_and_opens_a_shell(dh, monkey
     assert calls[2:] == [["docker", "exec", "-it", "docker0_x", "bash", "-c", "bash; exit 0"]]
 
 
+def test_run_mode_does_not_delete_the_log_it_never_reads(dh, monkeypatch):
+    """scratch/ may belong to root and the caller only to the docker group."""
+    helper, _, root = dh
+    set_tty(monkeypatch, helper, True)
+    (root / "scratch" / "x.bin.log").write_text("earlier run")
+
+    def refuse(path):
+        raise PermissionError(13, "Permission denied", path)
+    monkeypatch.setattr(_mod(helper)["os"], "remove", refuse)
+    assert helper._run_core(0, "-r", "auto", "/fw/x.bin", "docker0_x") == ("docker0_x", True)
+    with pytest.raises(PermissionError):           # these modes would read the old message
+        helper._run_core(0, "-c", "auto", "/fw/x.bin", "docker0_x")
+
+
 @pytest.mark.parametrize("rc", [1, 50, 126, 137])
 @pytest.mark.parametrize("tty", [True, False])
 @pytest.mark.parametrize("flag", ["-ed", "-er"])
@@ -163,8 +180,8 @@ elif argv.startswith("run -dit"):
     log("run begin"); time.sleep(0.5); log("run end")
 elif argv.startswith("stop"):
     log("stop begin"); time.sleep(0.5); log("stop end")
-elif " pkill " in argv:
-    log("pkill")
+elif "kill -TERM --" in argv:
+    log("stop pipeline")
 elif " pgrep " in argv:
     sys.exit(1)
 elif "release_container_loops" in argv:
@@ -231,7 +248,7 @@ def test_sigterm_to_the_group_removes_the_container(repo_root, tmp_path, flag, w
         p.stdout.close()
     done = log.read_text().splitlines()
     assert done[:2] == ["run begin", "run end"], done
-    assert done[-4:] == ["pkill", "release loops", "stop begin", "stop end"], done
+    assert done[-4:] == ["stop pipeline", "release loops", "stop begin", "stop end"], done
     assert p.returncode == (-sig if sig == signal.SIGINT else 128 + sig), out
 
 
@@ -341,7 +358,6 @@ def test_partial_analysis_is_not_reported_as_finished(dh, monkeypatch, caplog, r
     (root / "images" / "5.tar.gz").write_text("x")
     log = root / "scratch" / "5" / "analysis_log"
     log.mkdir(parents=True)
-    (root / "scratch" / "x.bin.log").write_text("[*] start\n\n")
     for path, content in ((log.parent / "result", "true"), (log / "result", result), (log / "steps", steps)):
         if content is not None:
             path.write_text(content + ("" if path.name == "steps" else "\n"))
@@ -425,10 +441,12 @@ def test_batch_exits_nonzero_when_a_firmware_fails(dh, monkeypatch, tmp_path):
     ({"FIRMAE_EXTRACT_TMP_MIB": "256"}, ["-e", "FIRMAE_EXTRACT_TMP_MIB"]),
     ({"FIRMAE_DB_PASSWORD": "pw", "FIRMAE_DB_PORT": "5434"},
      ["-e", "FIRMAE_DB_PASSWORD", "-e", "FIRMAE_DB_PORT"]),
+    ({"FIRMAE_DOCKER_DB_HOST": "host.docker.internal", "FIRMAE_DB_PORT": "5433"},
+     ["-e", "FIRMAE_DB_PORT", "-e", "FIRMAE_DOCKER_DB_HOST"]),
 ])
 def test_container_settings_are_passed_by_name(dh, monkeypatch, env, expected):
     helper, calls, _ = dh
-    for name in ("FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT"):
+    for name in ("FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT", "FIRMAE_DOCKER_DB_HOST"):
         monkeypatch.delenv(name, raising=False)
     for k, v in env.items():
         monkeypatch.setenv(k, v)
@@ -439,6 +457,128 @@ def test_container_settings_are_passed_by_name(dh, monkeypatch, env, expected):
     assert passed == expected
     # only the names: the values never appear on the docker command line
     assert all(v not in run for v in env.values())
+
+
+# ---------------------------------------------------------- database address (FIRMAE_DOCKER_DB_HOST)
+
+@pytest.mark.parametrize("value", [
+    None, "", "172.17.0.1", "::1", "fd00::5", "::ffff:10.0.0.1", "host.docker.internal", "db",
+    "db-1.example.org", "1st.example.org", "a" * 63, ".".join(["a" * 61] * 4)])
+def test_db_host_accepts(dh, value):
+    _mod(dh[0])["check_db_host"]({} if value is None else {"FIRMAE_DOCKER_DB_HOST": value})
+
+
+@pytest.mark.parametrize("value", [
+    "/var/run/postgresql", "-h", "--privileged", "a,b", "10.0.0.1,10.0.0.2", "a b", " a", "a ", "a\n", "\n",
+    "a=b", "host=a", "a'b", 'a"b', "a;b", "$(id)", "a/b", "a:5433", "10.0.0.1:5433", "[::1]", "::1]",
+    "fe80::1%eth0", "fe80::1%a b", "1.2.3", "127.1", "999.1.1.1", "2130706433", "0x7f000001", "::g",
+    ".a", "a.", "a..b", "-a.b", "a-.b", "a.b-", "a_b", "\u00e9.example", "\u0661.1.1.1", "a" * 64,
+    ".".join(["a" * 61] * 4) + "aaaaaaa", "postgres://firmadyne:s3cret@db/firmware"])
+def test_db_host_rejects_without_repeating_the_value(dh, value):
+    mod = _mod(dh[0])
+    with pytest.raises(mod["DockerSetupError"], match="FIRMAE_DOCKER_DB_HOST must be") as e:
+        mod["check_db_host"]({"FIRMAE_DOCKER_DB_HOST": value})
+    assert "s3cret" not in str(e.value)
+
+
+def test_db_host_is_for_the_container_only(dh, clean_env):
+    """The host side keeps asking 127.0.0.1; a bad value starts no container."""
+    helper, calls, _ = dh
+    mod = _mod(helper)
+    asked = []
+    clean_env.setattr(mod["util"], "get_iid", lambda path, ip: asked.append(ip) or "")
+    clean_env.setattr(helper, "IID_WAIT_SECONDS", 2)
+    clean_env.setenv("FIRMAE_DOCKER_DB_HOST", "host.docker.internal")
+    assert helper._run_core(0, "-c", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", False)
+    assert asked == ["127.0.0.1"] * 2 and "FIRMAE_DOCKER_DB_HOST" in calls[0]
+    calls.clear()
+    clean_env.setenv("FIRMAE_DOCKER_DB_HOST", "a,b")
+    with pytest.raises(mod["DockerSetupError"], match="FIRMAE_DOCKER_DB_HOST"):
+        helper._run_core(0, "-c", "b", "/fw/x.bin", "docker0_x")
+    assert calls == []
+
+
+NO_DATABASE = (b"[*] /work/firmwares/x\xff.bin emulation start!!!\n",        # file names need not be UTF-8
+               b"[-] docker container failed to connect to the hosts' postgresql! Tried 172.17.0.1 port 5433; more\n")
+
+
+@pytest.mark.parametrize("iid, late", [("", False), (5, False), (5, True)])
+def test_unreachable_database_shows_the_containers_message(dh, clean_env, caplog, iid, late):
+    """The container knows which address it tried; its line is repeated as is. Also
+    for an image that is registered already (iid), and when the message comes only
+    after a connection timeout (late): the results of its earlier run stay."""
+    helper, _, root = dh
+    log = root / "scratch" / "x.bin.log"
+    helper.container_log = NO_DATABASE[0] if late else b"".join(NO_DATABASE)
+    work = root / "scratch" / "5"
+    work.mkdir()
+    (work / "x.bin.log").write_text("earlier run")
+    (root / "images").mkdir()
+    (root / "images" / "5.tar.gz").write_text("x")
+    clean_env.setattr(_mod(helper)["util"], "get_iid", lambda path, ip: iid)
+    clean_env.setattr(helper, "check_result", lambda *a, **kw: log.write_bytes(b"".join(NO_DATABASE)) and False)
+    assert helper._run_core(0, "-c", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", False)
+    assert caplog.messages[-1] == ("[-] docker0_x container failed to connect to the hosts' postgresql! "
+                                   "Tried 172.17.0.1 port 5433; more")
+    assert [p.name for p in work.iterdir()] == ["x.bin.log"] and (work / "x.bin.log").read_text() == "earlier run"
+
+
+def test_unreachable_database_ends_the_wait_for_the_tarball(dh, clean_env, caplog):
+    """Registered image, images/<iid>.tar.gz gone: the message comes while we wait for it."""
+    helper, _, root = dh
+    helper.container_log = NO_DATABASE[0]
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == 30:
+            (root / "scratch" / "x.bin.log").write_bytes(b"".join(NO_DATABASE))
+    clean_env.setattr(_mod(helper)["time"], "sleep", sleep)
+    clean_env.setattr(_mod(helper)["util"], "get_iid", lambda path, ip: 5)
+    assert helper._run_core(0, "-c", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", False)
+    assert len(slept) == 30 and "container failed to connect" in caplog.messages[-1]
+
+
+def test_containers_message_is_harmless_on_a_terminal(dh, caplog):
+    helper, _, root = dh
+    log = root / "scratch" / "x.bin.log"
+    log.write_bytes(NO_DATABASE[0] + "[-] container failed \x1b]0;PWNED\x07\x1b[2J\x08\x9b31m\u202e "
+                    "ge\u00e7ersiz\n".encode())
+    assert helper.database_failed("docker0_x", str(log))
+    assert caplog.messages == ["[-] docker0_x container failed ?]0;PWNED??[2J??31m? ge\u00e7ersiz"]
+
+
+def test_containers_message_is_read_up_to_a_limit(dh, monkeypatch, caplog):
+    helper, _, root = dh
+    log = root / "scratch" / "x.bin.log"
+    longest = ("container failed to connect to the hosts' postgresql! Tried %s port 65535: %s (settings: "
+               "FIRMAE_DOCKER_DB_HOST, with Docker Desktop host.docker.internal; FIRMAE_DB_PORT; "
+               "FIRMAE_DB_PASSWORD)" % ("a" * 253, "x" * 1000))      # util.py cuts the reason there
+    log.write_text("[*] start\n[-] docker %s\n" % longest)
+    assert helper.database_failed("docker0_x", str(log))
+    assert caplog.messages.pop() == "[-] docker0_x " + longest
+
+    class Endless(io.StringIO):
+        def readline(self, size=-1):
+            assert 0 < size <= 4096
+            return "container failed ".ljust(size, "x")
+    monkeypatch.setitem(_mod(helper), "open", lambda *a, **kw: Endless())
+    assert helper.database_failed("docker0_x", str(log)) and len(caplog.messages[-1]) < 4200
+
+
+def test_log_of_an_earlier_failed_run_is_not_read(dh, clean_env):
+    """The container's shell may truncate the log late: until then there is none."""
+    helper, calls, root = dh
+    log = root / "scratch" / "x.bin.log"
+    log.write_bytes(b"".join(NO_DATABASE))
+    helper.container_log = None
+    (root / "scratch" / "5").mkdir()
+    (root / "images").mkdir()
+    (root / "images" / "5.tar.gz").write_text("x")
+    clean_env.setattr(_mod(helper)["util"], "get_iid", lambda path, ip: 5)
+    clean_env.setattr(helper, "check_result", lambda *a, **kw: log.write_text("[*] start\n\n") and True)
+    assert helper._run_core(0, "-c", "b", "/fw/x.bin", "docker0_x") == ("docker0_x", True)
+    assert (root / "scratch" / "5" / "x.bin.log").read_text() == "[*] start\n\n" and not log.exists()
 
 
 # ---------------------------------------------------------- libhwmock (FIRMAE_HWMOCK, opt-in)
@@ -740,11 +880,48 @@ def test_stop_core_terminates_the_pipeline_releases_loops_then_stops(dh, monkeyp
     helper.stop_core("docker0_x")
     docker = [c for c in calls if c[:1] == ["docker"]]
     assert docker == [
-        ["docker", "exec", "docker0_x", "pkill", "-TERM", "-f", "python3 -m firmae"],
+        ["docker", "exec", "docker0_x", "bash", "-c", helper.STOP_PIPELINE],
         ["docker", "exec", "docker0_x", "bash", "-c",
          "cd /work/FirmAE && source ./firmae.config && release_container_loops"],
         ["docker", "stop", "docker0_x"],
     ]
+
+
+@pytest.mark.linux
+def test_stop_core_reaches_a_shell_that_waits_for_its_foreground_tool(dh, monkeypatch, tmp_path):
+    """run_mode.sh runs run.sh, analyses_all.sh and debug.py in the foreground:
+    bash runs its TERM trap only after they ended. `docker exec` is replaced by
+    running the command here; pgrep and pkill are stubs that name our process."""
+    helper, _, _ = dh
+    popen = subprocess.Popen
+    p = popen(["bash", "-c", "trap 'exit 143' TERM; echo ready; sleep 60; exit 0"],
+              stdout=subprocess.PIPE, start_new_session=True)
+    try:
+        assert p.stdout.readline() == b"ready\n"
+        (tmp_path / "bin").mkdir()
+        for name, body in (("pgrep", "echo %d" % p.pid), ("pkill", "kill -TERM %d" % p.pid)):
+            (tmp_path / "bin" / name).write_text("#!/bin/sh\n%s\n" % body)
+            (tmp_path / "bin" / name).chmod(0o755)
+        env = dict(os.environ, PATH="%s:%s" % (tmp_path / "bin", os.environ["PATH"]))
+
+        def run(argv, **kw):
+            assert argv[:3] == ["docker", "exec", "docker0_x"]
+            local = argv[3:]
+            if "release_container_loops" in local[-1]:
+                return subprocess.CompletedProcess(argv, 0)
+            with popen(local, env=env, stdout=subprocess.DEVNULL, start_new_session=True) as q:
+                return subprocess.CompletedProcess(argv, q.wait(10))
+        monkeypatch.setattr(_mod(helper)["sp"], "run", run)
+        waited = []
+        monkeypatch.setattr(helper, "pipeline_running", lambda name: waited.append(1) or False)
+        helper.stop_core("docker0_x")
+        assert waited == [1]                       # a pipeline was found and signalled
+        assert p.wait(timeout=10) == 143
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+        p.stdout.close()
 
 
 def test_stop_core_without_a_running_pipeline_does_not_wait(dh, monkeypatch):
@@ -755,7 +932,7 @@ def test_stop_core_without_a_running_pipeline_does_not_wait(dh, monkeypatch):
     def run(argv, *a, **kw):
         if argv[:1] == ["docker"]:
             calls.append(argv)
-            return subprocess.CompletedProcess(argv, 1 if "pkill" in argv else 0)
+            return subprocess.CompletedProcess(argv, 1 if helper.STOP_PIPELINE in argv else 0)
         return real_run(argv, *a, **kw)
     monkeypatch.setattr(mod["sp"], "run", run)
     waited = []
@@ -781,7 +958,8 @@ def test_stop_core_still_stops_when_docker_exec_fails(dh, monkeypatch):
 LIMIT_VARS = ("FIRMAE_MAX_PARALLEL", "FIRMAE_DOCKER_MEMORY", "FIRMAE_DOCKER_CPUS",
               "FIRMAE_DOCKER_PIDS", "FIRMAE_QEMU_MEM_MAX", "FIRMAE_QEMU_CPU_QUOTA",
               "FIRMAE_QEMU_TASKS_MAX", "FIRMAE_HWMOCK", "FIRMAE_DOCKER_PRIVILEGED",
-              "FIRMAE_DOCKER_APPARMOR", "FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT")
+              "FIRMAE_DOCKER_APPARMOR", "FIRMAE_DB_PASSWORD", "FIRMAE_DB_PORT",
+              "FIRMAE_DOCKER_DB_HOST")
 
 
 @pytest.fixture
@@ -905,6 +1083,7 @@ def test_invalid_docker_limit_starts_no_container(dh, clean_env):
     ("FIRMAE_DOCKER_MEMORY", "0"), ("FIRMAE_DOCKER_MEMORY", "5m"),
     ("FIRMAE_DOCKER_CPUS", "0"), ("FIRMAE_DOCKER_PIDS", "x"),
     ("FIRMAE_QEMU_MEM_MAX", "2G"), ("FIRMAE_QEMU_CPU_QUOTA", "100"), ("FIRMAE_QEMU_TASKS_MAX", "50"),
+    ("FIRMAE_DOCKER_DB_HOST", "/var/run/postgresql"),
 ])
 def test_bad_setting_exits_1_before_any_docker_call(dh, clean_env, mode, name, value):
     helper, calls, root = dh

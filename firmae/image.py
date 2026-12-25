@@ -27,6 +27,9 @@ What is new:
   removes whatever has the final name and creates a fresh file with
   O_CREAT|O_EXCL|O_NOFOLLOW; modes are set on the descriptor, the FIRMAE_ETC
   `sed -i` edits are done here on a descriptor too.
+* The two chroot steps are confined (enter_chroot): fixed environment, only the
+  capabilities the script needs, no_new_privs, own PID, network and IPC
+  namespaces.
 * firmadyne/init and firmadyne/service are copied out of the image only if
   they are regular files (no symlink, FIFO, device) of bounded size.
 """
@@ -78,6 +81,7 @@ T_CHROOT = 1800        # inferFile.sh / fixImage.sh run find/grep over the whole
 T_SYNC = 600
 T_FSCK = 1200
 STOP_GRACE = 5         # SIGTERM -> SIGKILL for a child's process group
+CHROOT_STOP_GRACE = 1  # the same for a chroot step: pid 1 of its namespace, it ignores SIGTERM
 GUARD_REAP = 1         # waiting for the killed guard of a command (see _Group)
 
 # Cleanup (Held.release) runs inside the pipeline's grace period: on a stage
@@ -85,6 +89,7 @@ GUARD_REAP = 1         # waiting for the killed guard of a command (see _Group)
 # group and SIGKILLs it pipeline.STAGE_GRACE (60) seconds later. Worst case
 # from that signal to our exit:
 #   stopping the interrupted command  run_overhead(STOP_GRACE) = 2*5 + 1 = 11
+#                                     (a chroot step: CHROOT_STOP_GRACE, less)
 #   + all of Held.release()           CLEANUP_BUDGET                    = 36
 #   = 47 s < 60 s (test_cleanup_fits_in_the_pipeline_grace).
 # Every cleanup command gets min(its cap, time left - its own stop overhead)
@@ -844,6 +849,79 @@ def install_hwmock(root, hwmock, script_dir, firmae_etc):
             edit_file(fd, HWMOCK_WRAPPER, (_FIRMADYNE_SH,), "/firmadyne/" + HWMOCK_WRAPPER)
 
 
+# ---------------------------------------------------------------- the chroot steps
+
+# <linux/capability.h>, <linux/prctl.h>
+CAP_DAC_OVERRIDE, CAP_FOWNER, CAP_FSETID, CAP_MKNOD = 1, 3, 4, 27
+CAPABILITY_VERSION_3 = 0x20080522
+PR_CAPBSET_READ, PR_CAPBSET_DROP, PR_SET_NO_NEW_PRIVS = 23, 24, 38
+
+# files of any owner and mode are read, replaced and chmod'ed (FSETID: without
+# it chmod drops setgid bits); only fixImage.sh creates device nodes
+INFER_CAPS = (CAP_DAC_OVERRIDE, CAP_FOWNER)
+FIX_CAPS = (CAP_DAC_OVERRIDE, CAP_FOWNER, CAP_FSETID, CAP_MKNOD)
+
+# All a chroot step gets, besides the two switches. Without LC_ALL the static
+# bash reads the locale archive of the image; without HOME or SHELL it calls
+# getpwuid(), and glibc then loads the NSS modules named by the image's
+# nsswitch.conf -- code of the firmware. The scripts call everything through
+# /busybox: PATH names a directory that cannot exist (/firmadyne is ours).
+CHROOT_ENV = {"PATH": "/firmadyne/nopath", "HOME": "/", "SHELL": "/bin/sh", "LC_ALL": "C"}
+CHROOT_STEP = "--chroot-step"       # image.py --chroot-step <root> <caps> <command...>
+
+
+def chroot_env(cfg):
+    return dict(CHROOT_ENV, FIRMAE_BOOT=cfg.FIRMAE_BOOT, FIRMAE_ETC=cfg.FIRMAE_ETC)
+
+
+def run_chrooted(cfg, root, caps, argv):
+    """chroot root argv..., confined. No mount namespace: it would hold a copy
+    of every mount of the host, so the image of a run finishing meanwhile would
+    stay mounted (its loop device busy); without CAP_SYS_ADMIN nothing in the
+    chroot can mount anyway."""
+    unshare = shutil.which("unshare")
+    if not unshare:
+        raise ImageError("unshare: command not found", EXIT_NOT_FOUND)
+    rc, _ = run([unshare, "--pid", "--net", "--ipc", "--fork", "--kill-child", "--",
+                 sys.executable, "-I", os.path.abspath(__file__),
+                 CHROOT_STEP, root, ",".join(str(c) for c in caps)] + argv,
+                T_CHROOT, env=chroot_env(cfg), grace=CHROOT_STOP_GRACE)
+    if rc != 0:
+        raise ImageError("Error: chroot %s failed with exit %d" % (argv[-1], rc), _exit_code(rc))
+
+
+def enter_chroot(root, caps, argv):
+    """The child side of run_chrooted: chroot, give up every capability but
+    `caps` for good, exec argv. CAP_SYS_CHROOT and CAP_SETPCAP are needed on the
+    way, so setpriv(1) in front of chroot(1) could not drop them. Nothing may be
+    imported after os.chroot: it would come from the image."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def call(name, *args):
+        if getattr(libc, name)(*args) != 0:
+            raise OSError(ctypes.get_errno(), "%s: %s" % (name, os.strerror(ctypes.get_errno())))
+
+    os.chroot(root)
+    os.chdir("/")
+    for cap in range(64):
+        if cap not in caps and libc.prctl(PR_CAPBSET_READ, cap, 0, 0, 0) == 1:
+            call("prctl", PR_CAPBSET_DROP, cap, 0, 0, 0)
+    header = (ctypes.c_uint32 * 2)(CAPABILITY_VERSION_3, 0)
+    data = (ctypes.c_uint32 * 6)()              # 2 x (effective, permitted, inheritable)
+    call("capget", header, data)
+    keep = sum(1 << c for c in caps)
+    for word in (0, 1):
+        data[3 * word + 1] &= keep >> 32 * word & 0xFFFFFFFF
+        data[3 * word] = data[3 * word + 1]
+        data[3 * word + 2] = 0
+    call("capset", header, data)
+    call("prctl", PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+    for s in (signal.SIGPIPE, signal.SIGXFSZ):  # ignored by python, and exec keeps that
+        signal.signal(s, signal.SIG_DFL)
+    os.execv(argv[0], argv)
+
+
 # ---------------------------------------------------------------- the flow
 
 def as_bool(name, value):
@@ -851,12 +929,6 @@ def as_bool(name, value):
     if value not in ("true", "false"):
         raise ImageError("Error: %s must be 'true' or 'false', not %r" % (name, value))
     return value == "true"
-
-
-def chroot_env(cfg):
-    env = dict(os.environ)
-    env.update(FIRMAE_BOOT=cfg.FIRMAE_BOOT, FIRMAE_ETC=cfg.FIRMAE_ETC)
-    return env
 
 
 def build(cfg, iid, arch, root):
@@ -935,7 +1007,7 @@ def build(cfg, iid, arch, root):
         if os.path.exists(work_dir + "/kernelInit"):
             put_top(mountpoint, work_dir + "/kernelInit", "kernelInit")
         put_top(mountpoint, os.path.join(script_dir, "inferFile.sh"), "inferFile.sh")
-        check(["chroot", mountpoint, "/bash-static", "/inferFile.sh"], T_CHROOT, env=chroot_env(cfg))
+        run_chrooted(cfg, mountpoint, INFER_CAPS, ["/bash-static", "/inferFile.sh"])
         remove_top(mountpoint, "bash-static")
         remove_top(mountpoint, "inferFile.sh")
         remove_top(mountpoint, "kernelInit", missing_ok=True)
@@ -945,7 +1017,7 @@ def build(cfg, iid, arch, root):
 
         say("----Patching Filesystem (chroot)----")
         put_top(mountpoint, os.path.join(script_dir, "fixImage.sh"), "fixImage.sh")
-        check(["chroot", mountpoint, "/busybox", "ash", "/fixImage.sh"], T_CHROOT, env=chroot_env(cfg))
+        run_chrooted(cfg, mountpoint, FIX_CAPS, ["/busybox", "ash", "/fixImage.sh"])
         remove_top(mountpoint, "fixImage.sh")
         remove_top(mountpoint, "busybox")
 
@@ -980,6 +1052,12 @@ USAGE = "Usage: makeImage.sh <image ID> [<architecture>]"
 
 def main(argv=None, root=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == [CHROOT_STEP]:
+        try:
+            enter_chroot(argv[1], [int(c) for c in argv[2].split(",")], argv[3:])
+        except BaseException as e:      # no traceback: that could import from the image
+            say("Error: cannot enter the chroot: %s" % e)
+        os._exit(EXIT_FAILURE)
     if not argv or re.fullmatch(r"[0-9]+", argv[0]) is None:
         say(USAGE)
         return EXIT_FAILURE

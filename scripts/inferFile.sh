@@ -1,57 +1,66 @@
 # shellcheck shell=bash
+# Runs as root, chroot'ed into the firmware: its file names and kernel strings
+# are data. No globbing, no unquoted expansion, no `test -v` or arithmetic on
+# them. (No here-string or <( ) either: both need the image's /tmp or /dev/fd.)
+set -f
+LC_ALL=C
 BUSYBOX="/busybox"
+# the only paths accepted as init candidates
+SANE_PATH='^/[A-Za-z0-9_./+,:@%=~#-]+$'
 
-${BUSYBOX} touch /firmadyne/init
-
-if [ "$FIRMAE_BOOT" = true ]; then
-  arr=()
+# init candidates, one per line, in the order they are tried
+list_candidates() {
   if [ -e /kernelInit ]; then
-    for FILE in `${BUSYBOX} strings ./kernelInit`
-    do
-      FULL_PATH=`${BUSYBOX} echo ${FILE} | ${BUSYBOX} awk '{split($0,a,"="); print a[2]}'`
-      arr+=("${FULL_PATH}")
-    done
+    "${BUSYBOX}" strings ./kernelInit | "${BUSYBOX}" tr ' \t' '\n\n' |
+      "${BUSYBOX}" awk '{split($0,a,"="); print a[2]}'
   fi
   # kernel not handle this program
   if [ -e /init ]; then
     if [ ! -d /init ]; then
-      arr+=(/init)
+      echo /init
     fi
   fi
-  for FILE in `${BUSYBOX} find / -name "preinitMT" -o -name "preinit" -o -name "rcS"`
-  do
-    arr+=(${FILE})
-  done
+  # a path with a newline would come out as two
+  "${BUSYBOX}" find / \( -name "preinitMT" -o -name "preinit" -o -name "rcS" \) ! -path $'*\n*'
+}
 
-  if (( ${#arr[@]} )); then
-    # convert to the unique array following the original order
-    uniq_arr=($(${BUSYBOX} tr ' ' '\n' <<< "${arr[@]}" | ${BUSYBOX} awk '!u[$0]++' | ${BUSYBOX} tr '\n' ' '))
-    for FILE in "${uniq_arr[@]}"
-    do
-      if [ -d ${FILE} ]; then
+"${BUSYBOX}" touch /firmadyne/init
+
+if [ "$FIRMAE_BOOT" = true ]; then
+  # the whole list first (the loop changes the image), unique in the original order
+  CANDIDATES=$(list_candidates | "${BUSYBOX}" awk '!u[$0]++')
+  printf '%s\n' "${CANDIDATES}" | while IFS= read -r FILE
+  do
+    [[ "${FILE}" =~ ${SANE_PATH} ]] || continue
+    if [[ -d "${FILE}" ]]; then
+      continue
+    fi
+    if [[ ! -e "${FILE}" ]]; then # can't found original file (symbolic link or just file)
+      if [[ -h "${FILE}" ]]; then # remove old symbolic link
+        "${BUSYBOX}" rm "${FILE}"
+      fi
+      # find original program from binary directories
+      FILE_NAME=$("${BUSYBOX}" basename "${FILE}")
+      [[ ${#FILE_NAME} -le 255 ]] || continue # too long for a file name
+      # match just this name: `.+.+` as operators takes quadratic time on a long line
+      # (no grep -F: in a binary, busybox then stops at the first NUL of a line)
+      NAME_RE=${FILE_NAME//./[.]}
+      NAME_RE=${NAME_RE//+/[+]}
+      if ("${BUSYBOX}" find /bin /sbin /usr/sbin /usr/sbin -type f -exec "${BUSYBOX}" grep -qr -e "${NAME_RE}" {} \;); then
+        TARGET_FILE=$("${BUSYBOX}" find /bin /sbin /usr/sbin /usr/sbin -type f -exec "${BUSYBOX}" grep -rl -e "${NAME_RE}" {} \; | "${BUSYBOX}" head -1)
+        [[ -n "${TARGET_FILE}" ]] || continue
+        "${BUSYBOX}" ln -s "${TARGET_FILE}" "${FILE}"
+      else
         continue
       fi
-      if [ ! -e ${FILE} ]; then # can't found original file (symbolic link or just file)
-        if [ -h ${FILE} ]; then # remove old symbolic link
-          ${BUSYBOX} rm ${FILE}
-        fi
-        # find original program from binary directories
-        FILE_NAME=`${BUSYBOX} basename ${FILE}`
-        if (${BUSYBOX} find /bin /sbin /usr/sbin /usr/sbin -type f -exec ${BUSYBOX} grep -qr ${FILE_NAME} {} \;); then
-          TARGET_FILE=`${BUSYBOX} find /bin /sbin /usr/sbin /usr/sbin -type f -exec ${BUSYBOX} egrep -rl ${FILE_NAME} {} \; | ${BUSYBOX} head -1`
-          ${BUSYBOX} ln -s ${TARGET_FILE} ${FILE}
-        else
-          continue
-        fi
-      fi
-      if [ -e ${FILE} ]; then
-        ${BUSYBOX} echo ${FILE} >> /firmadyne/init
-      fi
-    done
-  fi
+    fi
+    if [[ -e "${FILE}" ]]; then
+      printf '%s\n' "${FILE}" >> /firmadyne/init
+    fi
+  done
 fi
 
-${BUSYBOX} echo '/firmadyne/preInit.sh' >> /firmadyne/init
+"${BUSYBOX}" echo '/firmadyne/preInit.sh' >> /firmadyne/init
 
 if [ "$FIRMAE_ETC" = true ]; then
     if [ -e /etc/init.d/uhttpd ]; then

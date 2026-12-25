@@ -5,7 +5,9 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,7 @@ sys.path.insert(0, str(REPO / "analyses" / "fuzzer"))
 pytest.importorskip("bs4")
 pytest.importorskip("requests")
 fuzzer = pytest.importorskip("fuzzer")
+login = pytest.importorskip("login")
 
 
 # ---------------------------------------------------------------- comments
@@ -109,6 +112,102 @@ def test_main_cleans_up_when_get_information_raises(monkeypatch):
     with pytest.raises(RuntimeError):
         fuzzer.main()
     assert calls == ["extract", "clear"]
+
+
+# ---------------------------------------------------------------- redirects
+
+class Web:
+    """HTTP server on 127.0.0.1. pages: "<method> <path>" -> (status, headers, body)."""
+
+    def __init__(self, pages=()):
+        self.seen, self.pages = [], dict(pages)
+        web = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def answer(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                request = "%s %s" % (self.command, self.path)
+                web.seen.append(request)
+                code, headers, body = web.pages.get(request, (200, {}, b""))
+                self.send_response(code)
+                for header in headers.items():
+                    self.send_header(*header)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = answer
+
+            def log_message(self, *args):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_port
+        self.host = "127.0.0.1:%d" % self.port
+        threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
+
+
+@pytest.fixture
+def guest(monkeypatch):
+    web = Web()
+    monkeypatch.setattr(fuzzer, "TARGET", "127.0.0.1", raising=False)
+    yield web
+    web.server.shutdown()
+
+
+@pytest.fixture
+def host_service():
+    web = Web()
+    yield web
+    web.server.shutdown()
+
+
+@pytest.mark.parametrize("code", [302, 307])
+def test_the_firmware_cannot_redirect_requests_to_another_service(guest, host_service, code):
+    away = code, {"Location": "http://%s/admin" % host_service.host}, b""
+    guest.pages = {"GET /": away, "GET /a.asp": away, "POST /a.cgi": away, "POST /HNAP1/": away}
+    assert fuzzer.send_hnap_dummy(guest.port, "/HNAP1/Set", "d34d0") == (b"", code)
+    assert fuzzer.send_http_dummy(guest.port, "/a.asp", "get") == (b"", code)
+    assert fuzzer.send_http_dummy(guest.port, "/a.cgi", "post", params={"a": "d34d1"}) == (b"", code)
+    assert login.check_login_type(guest.host) == "unknown"
+    assert guest.seen == ["POST /HNAP1/", "GET /a.asp", "POST /a.cgi", "GET /"]
+    assert host_service.seen == []
+
+
+@pytest.mark.parametrize("page,kind,action", [
+    (b"log_pass", "dlink_asp", "/login.cgi"),
+    (b"/info/Login.html", "dlink_hnap", "/HNAP1/"),
+    (b"setup_top.htm", "belkin", "/login.cgi"),
+    (b"login.ccp", "trendnet_ccp", "/login.ccp"),
+])
+def test_the_firmware_cannot_redirect_a_login_to_another_service(guest, host_service, page, kind, action):
+    guest.pages = {"GET /": (200, {}, page),
+                   "POST " + action: (307, {"Location": "http://%s/" % host_service.host}, b"")}
+    assert login.get_session("dlink", guest.host)[0] == kind
+    assert guest.seen[1:] == ["POST " + action] * (2 if kind == "dlink_hnap" else 1)
+    assert host_service.seen == []
+
+
+def test_a_redirect_within_the_guest_is_followed(guest):
+    guest.pages = {"GET /": (302, {"Location": "/login.asp", "Set-Cookie": "id=7"}, b""),
+                   "GET /login.asp": (302, {"Location": "http://%s/login.htm" % guest.host}, b""),
+                   "GET /login.htm": (200, {}, b"login.ccp"),
+                   "GET /loop": (302, {"Location": "/loop"}, b"")}
+    assert login.check_login_type(guest.host) == "trendnet_ccp"
+    session = login.requests.Session()
+    assert login.request("get", "http://%s/" % guest.host, session).text == "login.ccp"
+    assert session.cookies["id"] == "7"
+    del guest.seen[:]
+    assert fuzzer.send_http_dummy(guest.port, "/loop", "get") == (b"", 302)
+    assert guest.seen == ["GET /loop"] * (1 + login.MAX_REDIRECTS)
+
+
+def test_origin_is_scheme_host_and_port():
+    guest = login.origin("http://192.0.2.7")
+    assert login.origin("http://192.0.2.7:80/login.htm") == guest
+    for other in ("https://192.0.2.7/", "http://192.0.2.7:8080/", "http://127.0.0.1/",
+                  "http://192.0.2.7@127.0.0.1/", "http://192.0.2.7%5C@127.0.0.1/", "http://192.0.2.70/"):
+        assert login.origin(other) != guest
 
 
 # ---------------------------------------------------------------- html / hnap

@@ -12,11 +12,13 @@ Ctrl-C, SIGTERM) the image's QEMU, mount, loop devices and TAP interfaces are
 released.
 """
 
+import contextlib
 import fcntl
 import hashlib
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import time
@@ -674,6 +676,18 @@ class Pipeline:
         except OSError as e:
             raise FirmAEError("start", ExitCode.EXTRACTION, "cannot read firmware %s: %s" % (infile, e))
 
+        # before the brand lookup, which needs the database too: docker-helper.py
+        # looks for this message in the second line of the log
+        if os.environ.get("FIRMAE_DOCKER"):
+            rc, why = self._capture(["./scripts/util.py", "check_connection", "_", cfg.PSQL_IP])
+            if rc != 0:
+                raise FirmAEError("start", ExitCode.DATABASE,
+                                  "docker container failed to connect to the hosts' postgresql! "
+                                  "Tried %s port %s: %s (settings: FIRMAE_DOCKER_DB_HOST, with Docker "
+                                  "Desktop host.docker.internal; FIRMAE_DB_PORT; FIRMAE_DB_PASSWORD)"
+                                  % (cfg.PSQL_IP, os.environ.get("FIRMAE_DB_PORT") or "5432",
+                                     why or "no reason given"))
+
         brand = self.brand
         if brand == "auto":
             rc, brand = self._capture(["./scripts/util.py", "get_brand", infile, cfg.PSQL_IP])
@@ -685,12 +699,6 @@ class Pipeline:
                                   "brand lookup failed (util.py get_brand exit %d; its error is shown above)" % rc)
         if brand == "auto":
             raise FirmAEError("start", ExitCode.USAGE, "Invalid brand %s" % infile)
-
-        if os.environ.get("FIRMAE_DOCKER"):
-            rc, _ = self._capture(["./scripts/util.py", "check_connection", "_", cfg.PSQL_IP])
-            if rc != 0:
-                raise FirmAEError("start", ExitCode.DATABASE,
-                                  "docker container failed to connect to the hosts' postgresql!")
 
         brand_args = ["-b", brand] if brand else []
         # bash: `basename ${INFILE%.*}` -- strip from the LAST dot of the whole path
@@ -867,25 +875,39 @@ class Pipeline:
         return ExitCode.OK
 
     def _run_mode(self, iid, arch, brand, ip, web, ping):
-        """analyze / debug / run / boot: interactive and terminal-bound, kept as
-        shell (scripts/run_mode.sh); it runs in our process group so Ctrl-C reaches it."""
+        """analyze / debug / run / boot, kept as shell (scripts/run_mode.sh). debug,
+        run and boot are interactive and terminal-bound: they run in our process
+        group so Ctrl-C reaches them. analyze is not: it gets a session of its own,
+        of which nothing is left when we return. It also gets SIGTERM when we die, and
+        our image lock (as stdin): the image stays locked until its tools are gone."""
         t = time.monotonic()
-        proc = subprocess.Popen(["bash", "scripts/run_mode.sh", self.option, iid, arch, brand, ip,
-                                 "true" if web else "false", "true" if ping else "false",
-                                 self.cfg.PSQL_IP],
-                                cwd=self.cfg.root, env=self.cfg.env())
+        analyze = self.option == "analyze"
+        proc = subprocess.Popen((["setpriv", "--pdeathsig", "TERM", "--"] if analyze else [])
+                                + ["bash", "scripts/run_mode.sh", self.option, iid, arch, brand, ip,
+                                   "true" if web else "false", "true" if ping else "false",
+                                   self.cfg.PSQL_IP],
+                                cwd=self.cfg.root, env=self.cfg.env(), start_new_session=analyze,
+                                stdin=self._lock_fd if analyze else None)
         try:
             rc = proc.wait()
         except BaseException:
             # Ctrl-C normally reaches run_mode.sh itself (same process group); a
             # SIGTERM to us only does not -- stop it, then let the caller clean up
             proc.terminate()
+            if not analyze:
+                # bash runs its trap only after the foreground command (run.sh, debug.py)
+                with contextlib.suppress(OSError):
+                    subprocess.run(["pkill", "-TERM", "-P", str(proc.pid)])
             try:
                 proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
             raise
+        finally:
+            if analyze:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
         if self.option == "analyze":
             self.state.write_time("analyze", time.monotonic() - t)
         return rc
